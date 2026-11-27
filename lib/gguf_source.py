@@ -130,7 +130,7 @@ def parse_source(text):
             return {"repo": repo, "revision": revision, "selector": selector, "url": text}
         _filename(path.rsplit("/", 1)[-1])
         return {"repo": None, "revision": "main", "selector": None, "url": text}
-    value = text.removeprefix("hf:")
+    value = text[3:] if text.startswith("hf:") else text
     location, colon, selector = value.partition(":")
     parts = location.split("/")
     if len(parts) < 2 or any(not re.fullmatch(r"[\w.-]+", p) or p in (".", "..")
@@ -190,7 +190,7 @@ def base_model_ids(metadata):
     values = list(values)
     for tag in tags:
         if isinstance(tag, str) and tag.startswith("base_model:"):
-            value = tag.removeprefix("base_model:")
+            value = tag[len("base_model:"):]
             if ":" in value:
                 kind, value = value.split(":", 1)
                 if kind != "quantized":

@@ -291,7 +291,7 @@ def download_remaining(spec, cache):
     if not spec.startswith("https://") or "/resolve/" not in spec:
         if not spec.startswith("https://") or urllib.parse.urlsplit(spec).hostname in ("huggingface.co", "hf.co"):
             spec = re.sub(r"^(?:https://)?(?:huggingface\.co|hf\.co)/", "", spec)
-            location, colon, suffix = spec.removeprefix("hf:").partition(":")
+            location, colon, suffix = (spec[3:] if spec.startswith("hf:") else spec).partition(":")
             if colon and location.lower().endswith(".gguf"):
                 if not re.fullmatch(r"[A-Za-z0-9_.-]+", suffix) or not re.search(
                         r"(?:^|[-.])" + re.escape(suffix) + r"(?:[.-]|$)", location, re.I):

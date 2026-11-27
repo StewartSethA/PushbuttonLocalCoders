@@ -466,6 +466,7 @@ class SourceTests(unittest.TestCase):
 
     def test_default_quant_and_recurrent_zero_kv(self):
         self.assertEqual(source.parse_source("hf:owner/repo")["selector"], "Q4_K_M")
+        self.assertEqual(source.parse_source("owner/repo:Q4_K_M")["repo"], "owner/repo")
         with mock.patch.object(source, "fetch_metadata", return_value=METADATA):
             self.assertEqual(source.resolve_files("owner/repo")["files"][0]["name"],
                              "Qwen-Q4_K_M.gguf")
@@ -561,6 +562,12 @@ class SourceTests(unittest.TestCase):
             expected = 8192 - min(8192, partial.stat().st_blocks * 512)
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(namespace["download_remaining"]("owner/repo:Q4_K_M", tmp), expected)
+                self.assertEqual(namespace["download_remaining"]("hf:owner/repo:Q4_K_M", tmp), expected)
+                self.assertEqual(namespace["download_remaining"](
+                    "hf:owner/repo/model-Q4_K_M.gguf:Q4_K_M", tmp), expected)
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    namespace["download_remaining"](
+                        "hf:owner/repo/model-Q4_K_M.gguf:Q8_0", tmp)
                 plan = pathlib.Path(tmp) / "plan.json"
                 plan.write_text(json.dumps({"servers": [{"hf_spec": "owner/repo:Q4_K_M"}]}))
                 self.assertEqual(namespace["plan_download_required"](str(plan), tmp),

@@ -15,6 +15,7 @@ on:
       - "lib/claude_local_*.sh"
       - "tests/test_claude_local_policy.sh"
       - "lib/pushbutton_download.*"
+      - "lib/gguf_source.py"
       - "tests/test_pushbutton_download.py"
       - "tests/test_claude_local.py"
       - "tests/test_frontend_startup.py"
@@ -37,6 +38,7 @@ on:
       - "lib/claude_local_*.sh"
       - "tests/test_claude_local_policy.sh"
       - "lib/pushbutton_download.*"
+      - "lib/gguf_source.py"
       - "tests/test_pushbutton_download.py"
       - "tests/test_claude_local.py"
       - "tests/test_frontend_startup.py"
@@ -69,3 +71,17 @@ jobs:
         run: python3 -m unittest -v tests/test_claude_local.py tests/test_claude_local_scheduler.py tests/test_frontend_startup.py tests/test_folders.py tests/test_storage_launchers.py
       - name: Download tests
         run: python3 -m unittest discover -s tests -p test_pushbutton_download.py -v
+
+  python38-download-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+      - name: Download compatibility tests
+        run: |
+          python -m unittest -v \
+            tests.test_pushbutton_download.SourceTests.test_folder_model_and_plan_guards_credit_safe_partial \
+            tests.test_pushbutton_download.SourceTests.test_default_quant_and_recurrent_zero_kv \
+            tests.test_pushbutton_download.MetadataTests.test_hub_base_identity_requires_direct_matching_quantization
