@@ -36,8 +36,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"status": "ok", "decode_sla": "UNKNOWN"})
         if urlsplit(self.path).path in {"/v1/models", "/models"}:
             routes = getattr(self.server, "routes", None)
-            names = list(routes) if routes is not None else [self.server.alias]
-            return self.reply(200, {"object": "list", "data": [{"id": name, "object": "model"} for name in names]})
+            capacities = ((name, route["capacity"]) for name, route in routes.items()) if routes is not None else [
+                (self.server.alias, self.server.capacity)]
+            models = [{"id": name, "object": "model",
+                       "context_length": min(capacity["context"], capacity.get("client_context", capacity["context"]))}
+                      for name, capacity in capacities]
+            return self.reply(200, {"object": "list", "data": models})
         return self.reply(404, {"error": {"message": "unknown guard endpoint"}})
 
     def do_POST(self):

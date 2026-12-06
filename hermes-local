@@ -436,6 +436,7 @@ PY
     hermes -p "$name" config set providers.pushbutton.base_url "$url" >/dev/null
     hermes -p "$name" config set providers.pushbutton.transport chat_completions >/dev/null
     hermes -p "$name" config set providers.pushbutton.extra_body.max_tokens "$output_tokens" >/dev/null
+    hermes -p "$name" config set "providers.pushbutton.models.$model_id.context_length" "$client_context" >/dev/null
     hermes -p "$name" config set model.context_length "$client_context" >/dev/null
     hermes -p "$name" config set compression.enabled true >/dev/null
     hermes -p "$name" config set compression.threshold_tokens "$compact_trigger" >/dev/null
@@ -585,6 +586,15 @@ plan_args=(plan --context "$CTX" --slots "$SLOTS")
 if ((${#MODELS[@]})); then plan_args+=("${MODELS[@]}"); else plan_args+=(--smart); fi
 python3 "$PLAN_PY" "${plan_args[@]}" > "$PLAN_FILE"
 print_plan
+python3 - "$PLAN_FILE" <<'PYCTX'
+import json, sys
+for server in json.load(open(sys.argv[1]))["servers"]:
+    capacity = server["capacity"]
+    window = min(capacity["context"], capacity["client_context"])
+    if window < 64000:
+        sys.exit(f"Hermes requires at least 64000 tokens per model. {server['id']} has {window}. "
+                 "Raise both context and client_context for this model before launching Hermes.")
+PYCTX
 validate_plan_download_space "$PLAN_FILE" "$CACHE_DIR" || exit 2
 prepare_host_compiler
 activate_cuda

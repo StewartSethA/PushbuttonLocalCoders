@@ -433,7 +433,8 @@ class ProxyTests(unittest.TestCase):
                         time.sleep(.05)
                 else:
                     self.fail("multi-route capacity proxy failed to start")
-                self.assertEqual({x["id"] for x in models["data"]}, {"large", "small"})
+                self.assertEqual({x["id"]: x["context_length"] for x in models["data"]},
+                                 {"large": self.guard.capacity.get("client_context", self.guard.capacity["context"]), "small": 64})
                 for model, output, expected in (("large", 32, 200), ("small", 16, 400), ("unknown", 16, 404), (None, 16, 400)):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                     conn.request("POST", "/v1/chat/completions", json.dumps({
