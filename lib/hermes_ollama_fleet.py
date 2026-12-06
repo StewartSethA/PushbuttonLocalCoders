@@ -57,10 +57,15 @@ def start_worker(stack, gpu, port, model, context, logdir):
     names = {m["name"] for m in api(url, "/api/tags")["models"]}
     if model not in names and model + ":latest" not in names:
         subprocess.run(["ollama", "pull", model], env=env, check=True)
-    api(url, "/api/generate", {"model": model, "keep_alive": -1}, timeout=300)
+    api(url, "/api/generate", {"model": model, "keep_alive": -1, "options": {"num_ctx": context}}, timeout=300)
     loaded = api(url, "/api/ps")["models"]
-    if not any(m["name"] in (model, model + ":latest") and m.get("size_vram", 0) >= m["size"] > 0 for m in loaded):
-        raise RuntimeError(f"{model} did not load fully on {gpu}. Check {logpath} or reduce --context.")
+    worker = next((m for m in loaded if m["name"] in (model, model + ":latest")), None)
+    if not worker or not (worker.get("size_vram", 0) >= worker["size"] > 0):
+        raise RuntimeError(f"{model} did not load fully on {gpu}. Check {logpath}.")
+    actual = worker.get("context_length")
+    if not isinstance(actual, int) or actual < context:
+        raise RuntimeError(f"{url}/api/ps reports context_length={actual} for {model}; "
+                           f"requested {context}. Check the Ollama version and available VRAM.")
     return url
 
 
@@ -86,7 +91,7 @@ def run(args, stack):
     count = min(len(devices), 16) if args.gpus is None else args.gpus
     if not 2 <= count <= min(16, len(devices)) or len(set(devices[:count])) != count:
         raise RuntimeError("Select 2–16 distinct available GPUs, including one for approvals.")
-    if not 1 <= args.port_base <= 65535 - count or args.context < 1:
+    if not 1 <= args.port_base <= 65535 - count:
         raise RuntimeError("Invalid port range or context length.")
     # Detect existing listeners before loading models on any card.
     for port in range(args.port_base, args.port_base + count + 1):
@@ -103,14 +108,15 @@ def run(args, stack):
     approval_url = urls.pop()
     router = ThreadingHTTPServer(("127.0.0.1", args.port_base + count), Handler)
     stack.callback(router.server_close)
-    router.pool = Pool([{"model": args.model, "url": url} for url in urls], least_busy=True)
+    router.pool = Pool([{"model": args.model, "url": url, "context_length": args.context} for url in urls], least_busy=True)
     router.verbose = False
     threading.Thread(target=router.serve_forever, daemon=True).start()
     stack.callback(router.shutdown)
     coder_url = f"http://127.0.0.1:{router.server_port}/v1"
     config = {
         "model": {"provider": "custom", "default": args.model, "base_url": coder_url,
-                  "api_mode": "chat_completions", "context_length": args.context},
+                  "api_mode": "chat_completions", "context_length": args.context,
+                  "ollama_num_ctx": args.context},
         "delegation": {"model": args.model, "base_url": coder_url,
                        "max_concurrent_children": max(1, len(urls) - 1), "max_spawn_depth": 1},
         "approvals": {"mode": "smart"},
@@ -133,12 +139,14 @@ def main():
     parser.add_argument("model", nargs="?", default="qwen3.8:27b")
     parser.add_argument("--gpus", type=int, help="total GPU count, including the reviewer (default: up to 16 visible GPUs)")
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
-    parser.add_argument("--context", type=int, default=32768)
+    parser.add_argument("--context", type=int, default=65536)
     parser.add_argument("--port-base", type=int, default=19280)
     parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get(
         "CLAUDE_LOCAL_STATE", "~/.local/share/pushbutton/claude-local")) / "hermes-fleet-logs")
     parser.add_argument("--tui", action="store_true")
     args = parser.parse_args()
+    if args.context < 64000:
+        parser.error("Hermes requires --context of at least 64000 tokens")
     args.approval_model = args.approval_model or args.model
     def interrupted(signum, frame):
         raise KeyboardInterrupt

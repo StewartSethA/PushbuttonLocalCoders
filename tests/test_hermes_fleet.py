@@ -31,7 +31,7 @@ class Worker(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
-        self.reply({"models": [{"name": "qwen3.8:27b", "size": 42, "size_vram": 42}]})
+        self.reply({"models": [{"name": "qwen3.8:27b", "size": 42, "size_vram": 42, "context_length": int(os.environ["OLLAMA_CONTEXT_LENGTH"])}]})
     def do_POST(self):
         assert os.environ["OLLAMA_NUM_PARALLEL"] == "1"
         self.reply({"gpu": os.environ["CUDA_VISIBLE_DEVICES"]})
@@ -44,9 +44,12 @@ from urllib.request import urlopen
 home = Path(os.environ["HERMES_HOME"])
 config = json.loads((home / "config.yaml").read_text())
 assert config["delegation"]["max_concurrent_children"] == 14
+assert config["model"]["context_length"] == config["model"]["ollama_num_ctx"] == 65536
 assert config["checkpoints"]["enabled"] is False
 def query(url):
     return json.load(urlopen(url + "/chat/completions", data=b"{}"))["gpu"]
+models = json.load(urlopen(config["delegation"]["base_url"] + "/models"))["data"]
+assert models[0]["context_length"] == 65536
 workers = {query(config["delegation"]["base_url"]) for _ in range(15)}
 assert workers == {"GPU-" + str(i) for i in range(15)}
 assert query(config["auxiliary"]["approval"]["base_url"]) == "GPU-15"

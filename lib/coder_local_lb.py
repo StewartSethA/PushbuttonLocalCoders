@@ -74,7 +74,10 @@ class Handler(BaseHTTPRequestHandler):
             for b in self.pool.backends:
                 mid = b.get("model", "local-coder")
                 if mid not in seen:
-                    models.append({"id": mid, "object": "model", "owned_by": "coder-local"})
+                    entry = {"id": mid, "object": "model", "owned_by": "coder-local"}
+                    if "context_length" in b:
+                        entry["context_length"] = b["context_length"]
+                    models.append(entry)
                     seen.add(mid)
             return self._json(200, {"object": "list", "data": models})
         return self._json(404, {"error": {"message": "route not found"}})

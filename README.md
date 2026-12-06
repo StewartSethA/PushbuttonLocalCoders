@@ -89,7 +89,7 @@ reviewer or one that returns a verdict without spending its budget on reasoning.
 
 The launcher starts one single-slot Ollama daemon per card, pulls missing tags
 into the normal Ollama model store, and checks full GPU residency before
-launching Hermes. Context defaults to 32768 tokens. Use `--context N` to change
+launching Hermes. Context defaults to 65536 tokens. Hermes requires at least 64000. Use `--context N` to change
 it. Ports are loopback only, starting at 19280, with the router immediately
 after the workers. Choose another range with `--port-base`.
 
