@@ -83,6 +83,33 @@ CAPTURE="$STATE_DIR/capture"
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
+    def test_hermes_headless_ssh_uses_manager_cli(self):
+        result = self.run_functions("hermes-local", ["launch_hermes"], """
+unset DISPLAY WAYLAND_DISPLAY
+UI=auto SSH_CONNECTION=remote MANAGER_PROFILE=team-manager RESUME=0
+say(){ :; }
+hermes(){ echo "$*"; }
+launch_hermes
+""")
+        self.assertEqual(result.stdout.strip(), "-p team-manager")
+
+    def test_hermes_desktop_handoff_keeps_guard_alive(self):
+        self.run_functions("hermes-local", ["launch_hermes"], """
+UI=desktop KEEP_SERVERS=0 MANAGER_PROFILE=team-manager
+say(){ :; }
+warn(){ :; }
+die(){ return 1; }
+hermes(){ [[ "$*" == "-p team-manager desktop" ]]; }
+# The detached UI still needs its guard after the short launch command returns.
+sleep 0.2 & worker=$!
+PIDS=("$worker")
+if launch_hermes; then
+    kill "$worker" 2>/dev/null || true
+    false
+fi
+! kill -0 "$worker" 2>/dev/null
+""")
+
     def test_hermes_writes_profile_soul_once_under_nounset(self):
         self.run_functions("hermes-local", ["write_soul_if_missing"], """
 unset name

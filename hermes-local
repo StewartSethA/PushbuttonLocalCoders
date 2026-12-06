@@ -20,7 +20,7 @@ PORT_BASE="${HERMES_LOCAL_PORT_BASE:-19180}"
 BOT_PREFIX="${HERMES_LOCAL_BOT_PREFIX:-pushbutton}"
 WEB_SEARCH_BACKEND="${HERMES_LOCAL_WEB_SEARCH_BACKEND:-exa}"
 WEB_EXTRACT_BACKEND="${HERMES_LOCAL_WEB_EXTRACT_BACKEND:-firecrawl}"
-UI=desktop
+UI=auto
 RESUME=0
 KEEP_SERVERS=0
 QUIET=0
@@ -53,9 +53,9 @@ Built-ins:
   deepseek-v4-flash (aliases: deepseek-v4-flash-0731, deepseek, dsv4)
 
 Hermes frontends:
-  --desktop              Hermes Desktop + Bot Mode (default)
+  --desktop              Hermes Desktop + Bot Mode (default with a display)
   --tui                  Hermes TUI using the manager profile
-  --cli                  Hermes classic CLI using the manager profile
+  --cli                  Hermes classic CLI using the manager profile (default on headless SSH)
   --resume               Resume latest manager session for TUI/CLI
 
 Harness options:
@@ -183,7 +183,9 @@ cleanup() {
     local p
     for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 needs_legacy_cuda() {
 python3 - "$PLAN_FILE" <<'PY'
@@ -496,10 +498,27 @@ configure_bots() {
 }
 
 launch_hermes() {
-    case "$UI" in
+    local mode="$UI" status
+    if [[ "$mode" == auto ]]; then
+        mode=desktop
+        if [[ -n "${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}" && -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+            say "SSH session has no graphical display; using Hermes CLI. Use --desktop to request a window."
+            mode=cli
+        fi
+    fi
+    case "$mode" in
         desktop)
             say "Launching Hermes Desktop Bot Mode with profile $MANAGER_PROFILE"
-            hermes -p "$MANAGER_PROFILE" desktop
+            hermes -p "$MANAGER_PROFILE" desktop || {
+                status=$?
+                warn "Hermes Desktop exited with status $status. For a terminal session use --cli."
+                return "$status"
+            }
+            if (( ! KEEP_SERVERS )); then
+                say "Desktop launcher returned. Keeping the model servers available. Press Ctrl-C here to stop them."
+                wait -n "${PIDS[@]}" || true
+                die "A managed model server or guard stopped; shutting down this session."
+            fi
             ;;
         tui)
             say "Launching Hermes TUI with profile $MANAGER_PROFILE"
