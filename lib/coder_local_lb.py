@@ -18,18 +18,30 @@ HOP_HEADERS = {
 
 
 class Pool:
-    def __init__(self, backends: list[dict]):
+    def __init__(self, backends: list[dict], least_busy=False):
         if not backends:
             raise ValueError("at least one backend is required")
         self.backends = backends
+        self._active = {id(b): 0 for b in backends} if least_busy else None
         self._i = 0
         self._lock = threading.Lock()
 
     def next(self) -> dict:
         with self._lock:
-            b = self.backends[self._i % len(self.backends)]
-            self._i += 1
+            if self._active is not None:
+                minimum = min(self._active.values())
+                while self._active[id(self.backends[self._i])] > minimum:
+                    self._i = (self._i + 1) % len(self.backends)
+            b = self.backends[self._i]
+            self._i = (self._i + 1) % len(self.backends)
+            if self._active is not None:
+                self._active[id(b)] += 1
             return b
+
+    def release(self, backend):
+        if self._active is not None:
+            with self._lock:
+                self._active[id(backend)] -= 1
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -120,6 +132,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
         finally:
             conn.close()
+            self.pool.release(backend)
 
 
 def main() -> int:
