@@ -83,6 +83,19 @@ CAPTURE="$STATE_DIR/capture"
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
+    def test_hermes_writes_profile_soul_once_under_nounset(self):
+        self.run_functions("hermes-local", ["write_soul_if_missing"], """
+unset name
+HOME="$STATE_DIR"
+mkdir -p "$HOME/.hermes/profiles/manager" "$HOME/.hermes/profiles/coder"
+write_soul_if_missing manager 'Manager instructions'
+write_soul_if_missing coder 'Coder instructions'
+write_soul_if_missing manager 'Replacement instructions'
+""")
+        profiles = self.root / ".hermes" / "profiles"
+        self.assertEqual((profiles / "manager/SOUL.md").read_text(), "Manager instructions\n")
+        self.assertEqual((profiles / "coder/SOUL.md").read_text(), "Coder instructions\n")
+
     def test_all_backends_launch_total_context_and_parallel_slots_and_keep_capacity(self):
         for frontend in FRONTENDS:
             with self.subTest(frontend=frontend):

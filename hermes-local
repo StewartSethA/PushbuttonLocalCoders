@@ -451,7 +451,8 @@ PY
 }
 
 write_soul_if_missing() {
-    local name="$1" text="$2" file="$HOME/.hermes/profiles/$name/SOUL.md"
+    local name="$1" text="$2"
+    local file="$HOME/.hermes/profiles/$name/SOUL.md"
     [[ -s "$file" ]] && return 0
     printf '%s\n' "$text" > "$file"
 }
