@@ -50,6 +50,7 @@ Models use the same positional mapping as claude-local:
 
 Built-ins:
   qwen3.6:35b qwen3.8:27b nemotron-3.5-lightning glm-5.3-flash
+  gemma4:26b gemma4:12b qwen4:35b-a3b (experimental)
   deepseek-v4-flash (aliases: deepseek-v4-flash-0731, deepseek, dsv4)
 
 Hermes frontends:

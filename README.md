@@ -305,6 +305,40 @@ Hermes creates durable Pushbutton manager/fast/coder/reviewer/deep Bot profiles.
 Use the Desktop UI to delegate work between the Bots; their memory/profile state
 persists while the local model endpoints are refreshed on each launch.
 
+### RAG/chat models on a stock RTX 3090 (24 GiB)
+
+Use one model at a time and start with a 65,536-token slot:
+
+```bash
+hermes-local 'gemma4:26b@context=65536,quant=Q4_K_M'
+hermes-local 'gemma4:12b@context=65536,quant=Q6_K'
+hermes-local 'qwen4:35b-a3b@context=65536,quant=IQ4_XS'
+```
+
+These selectors use text-only instruction-tuned GGUFs, embedded chat templates
+and the existing context/slot planner, with Q8 KV defaults. The planner also
+offers lower-memory quantizations; no model-specific speed or tool-use score
+is claimed from local testing. Run `pushbutton-select --frontend hermes-local
+MODEL --context 65536 --plan-only` first to check live free VRAM.
+
+Qwen4 is **experimental**. Its IQ4_XS artifact is approximately 32 GB on disk
+including the PLE lookup table; the GPU planner conservatively budgets 20 GiB
+of resident weights before KV/buffers, using mmap and lazy PLE loading with the
+lookup table on CPU/disk, not CPU expert offload or unified-memory spill.
+A fast local SSD and current upstream llama.cpp (Qwen4 support merged
+December 3, 2026) are required. If free VRAM is insufficient, try IQ3_XXS;
+do not force a fit. Disk checks still include both shards and the reserve.
+The CPU planner conservatively charges all weights. A cached llama.cpp build
+that predates the new architectures must be refreshed with
+`CLAUDE_LOCAL_REBUILD=1 hermes-local ...` (or `--update-engine` for the generic
+instance). GPU estimates assume default sliding-window allocation for Gemma and
+lazy table loading for Qwen4; they are not measured allocation guarantees.
+
+Sources: [Gemma 26B GGUF](https://huggingface.co/bartowski/google_gemma-4-26B-A4B-it-GGUF),
+[Gemma 12B GGUF](https://huggingface.co/bartowski/gemma-4-12B-it-GGUF),
+[Qwen4 GGUF and lazy-load recipe](https://huggingface.co/stealth-model/Qwen4-35B-A3B-GGUF),
+[upstream Qwen4 support](https://github.com/ggml-org/llama.cpp/pull/33626).
+
 ### Qwen Code
 
 ```bash
@@ -471,6 +505,9 @@ The hardware-aware local planner currently knows these selectors:
 
 | Selector | Intended use |
 |---|---|
+| `gemma4:26b` | Gemma 4 26B-A4B instruction-tuned RAG/chat MoE |
+| `gemma4:12b` | Gemma 4 12B instruction-tuned RAG/chat |
+| `qwen4:35b-a3b` | Experimental Qwen4 MoE, lazy PLE lookup on SSD |
 | `ornith-1.5:9b` | Small dense coder; GGUF joint placement |
 | `qwen3.5:9b` | Small hybrid coding/reasoning model; GGUF metadata-resolved Q4 |
 | `granite4.2:8b` | Tool-calling/coding assistant; GGUF metadata-resolved Q4 |

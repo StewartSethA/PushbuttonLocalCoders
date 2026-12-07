@@ -78,6 +78,10 @@ QUANT_BPW = {
 # (linear attention / Mamba) only pay KV for their attention layers. These are
 # planning assumptions; measured strategy benchmarks supersede them.
 MODEL_ARCH = {
+    # Conservative full-context CPU envelopes (SWA charged at maximum width).
+    "gemma4:26b": dict(total_b=26, active_b=3.8, attn_layers=30, q_dim=4096, kv_dim=2048),
+    "gemma4:12b": dict(total_b=12, active_b=12, attn_layers=48, q_dim=4096, kv_dim=2048),
+    "qwen4:35b-a3b": dict(total_b=56, active_b=3, attn_layers=10, q_dim=4096, kv_dim=640),
     "ornith-1.5:9b": dict(total_b=9.0, active_b=9.0, attn_layers=8, q_dim=4096, kv_dim=1024),
     "ornith-1.5:35b-a3b": dict(total_b=35.0, active_b=3.0, attn_layers=10, q_dim=4096, kv_dim=512),
     "qwen3.8:27b": dict(total_b=27.0, active_b=27.0, attn_layers=16, q_dim=6144, kv_dim=1024),

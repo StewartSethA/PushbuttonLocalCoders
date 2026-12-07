@@ -110,3 +110,39 @@ hermes-local qwen3.6:35b --cli --resume
 You can still configure a Hermes profile manually to use Codex OAuth or another cloud provider after the local Bot roster exists. That is separate from the Pushbutton local model mapping.
 
 The current llama.cpp backends use `-np 1`. Distinct model servers can run concurrently, but multiple Hermes Bots sharing one model backend may serialize inference. A future scheduler improvement can replicate a model or raise parallel slots automatically when spare GPUs and KV-cache headroom make that worthwhile.
+
+
+### RAG/chat models on a stock RTX 3090 (24 GiB)
+
+Use one model at a time and start with a 65,536-token slot:
+
+```bash
+hermes-local 'gemma4:26b@context=65536,quant=Q4_K_M'
+hermes-local 'gemma4:12b@context=65536,quant=Q6_K'
+hermes-local 'qwen4:35b-a3b@context=65536,quant=IQ4_XS'
+```
+
+These selectors use text-only instruction-tuned GGUFs, embedded chat templates
+and the existing context/slot planner, with Q8 KV defaults. The planner also
+offers lower-memory quantizations; no model-specific speed or tool-use score
+is claimed from local testing. Run `pushbutton-select --frontend hermes-local
+MODEL --context 65536 --plan-only` first to check live free VRAM.
+
+Qwen4 is **experimental**. Its IQ4_XS artifact is approximately 32 GB on disk
+including the PLE lookup table; the GPU planner conservatively budgets 20 GiB
+of resident weights before KV/buffers, using mmap and lazy PLE loading with the
+lookup table on CPU/disk, not CPU expert offload or unified-memory spill.
+A fast local SSD and current upstream llama.cpp (Qwen4 support merged
+December 3, 2026) are required. If free VRAM is insufficient, try IQ3_XXS;
+do not force a fit. Disk checks still include both shards and the reserve.
+The CPU planner conservatively charges all weights. A cached llama.cpp build
+that predates the new architectures must be refreshed with
+`CLAUDE_LOCAL_REBUILD=1 hermes-local ...` (or `--update-engine` for the generic
+instance). GPU estimates assume default sliding-window allocation for Gemma and
+lazy table loading for Qwen4; they are not measured allocation guarantees.
+
+Sources: [Gemma 26B GGUF](https://huggingface.co/bartowski/google_gemma-4-26B-A4B-it-GGUF),
+[Gemma 12B GGUF](https://huggingface.co/bartowski/gemma-4-12B-it-GGUF),
+[Qwen4 GGUF and lazy-load recipe](https://huggingface.co/stealth-model/Qwen4-35B-A3B-GGUF),
+[upstream Qwen4 support](https://github.com/ggml-org/llama.cpp/pull/33626).
+
