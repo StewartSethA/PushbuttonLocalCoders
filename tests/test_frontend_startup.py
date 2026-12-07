@@ -134,11 +134,16 @@ download_model_fast(){ printf -v "$3" '%s' model.gguf; }
 free_port(){ echo 18001; }; curl(){ return 0; }
 verify_capacity(){ printf '%s' "$2" >"$STATE_DIR/verified"; }
 start_log_follower(){ echo ''; }; stop_log_follower(){ :; }
-env(){ printf '%s\\n' "$@" >"$CAPTURE"; }
+env(){ echo backend-stdout; echo backend-stderr >&2; printf '%s\\n' "$@" >"$CAPTURE"; }
 start_backends
 wait
 """
-                self.run_functions(frontend, [row_function, "start_backends"], body)
+                result = self.run_functions(frontend, [row_function, "start_backends"], body)
+                if frontend == "hermes-local":
+                    log = (self.root / "logs/hermes-model-a.log").read_text()
+                    for message in ("backend-stdout", "backend-stderr"):
+                        self.assertIn(message, log)
+                        self.assertNotIn(message, result.stdout + result.stderr)
                 args = (self.root / "capture").read_text().splitlines()
                 self.assertEqual(args[args.index("-c") + 1], "24576")
                 self.assertEqual(args[args.index("-np") + 1], "3")
