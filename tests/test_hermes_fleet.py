@@ -1,0 +1,83 @@
+"""Exercise the fleet with local HTTP workers and a stand-in Hermes client."""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class FleetTest(unittest.TestCase):
+    def test_sixteen_gpu_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def executable(name, script):
+                path = root / name
+                path.write_text("#!/usr/bin/env python3\n" + script)
+                path.chmod(0o755)
+
+            executable("nvidia-smi", "for i in range(16): print('GPU-' + str(i))")
+            executable("ollama", """
+import json, os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Worker(BaseHTTPRequestHandler):
+    def reply(self, data):
+        body = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        self.reply({"models": [{"name": "qwen3.8:27b", "size": 42, "size_vram": 42, "context_length": int(os.environ["OLLAMA_CONTEXT_LENGTH"])}]})
+    def do_POST(self):
+        assert os.environ["OLLAMA_NUM_PARALLEL"] == "1"
+        self.reply({"gpu": os.environ["CUDA_VISIBLE_DEVICES"]})
+HTTPServer(("127.0.0.1", int(os.environ["OLLAMA_HOST"].split(":")[-1])), Worker).serve_forever()
+""")
+            executable("hermes", """
+import os, json
+from pathlib import Path
+from urllib.request import urlopen
+home = Path(os.environ["HERMES_HOME"])
+config = json.loads((home / "config.yaml").read_text())
+assert config["delegation"]["max_concurrent_children"] == 14
+assert config["model"]["context_length"] == config["model"]["ollama_num_ctx"] == 65536
+assert config["checkpoints"]["enabled"] is False
+def query(url):
+    return json.load(urlopen(url + "/chat/completions", data=b"{}"))["gpu"]
+models = json.load(urlopen(config["delegation"]["base_url"] + "/models"))["data"]
+assert models[0]["context_length"] == 65536
+workers = {query(config["delegation"]["base_url"]) for _ in range(15)}
+assert workers == {"GPU-" + str(i) for i in range(15)}
+assert query(config["auxiliary"]["approval"]["base_url"]) == "GPU-15"
+Path(os.environ["REPORT"]).write_text(str(home))
+""")
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
+                       REPORT=str(root / "report"))
+            env.pop("CUDA_VISIBLE_DEVICES", None)
+            # Find a contiguous free range for 16 workers and their router.
+            for base in range(32000, 60000, 17):
+                sockets = []
+                try:
+                    for port in range(base, base + 17):
+                        sock = socket.socket()
+                        sockets.append(sock)
+                        sock.bind(("127.0.0.1", port))
+                    break
+                except OSError:
+                    continue
+                finally:
+                    for sock in sockets:
+                        sock.close()
+            else:
+                self.fail("No free port range")
+            subprocess.run([ROOT / "hermes-local", "--ollama-fleet", "--port-base",
+                            str(base), "--log-dir", str(root / "logs")],
+                           env=env, check=True, timeout=60)
+            self.assertFalse(Path((root / "report").read_text()).exists())
+            for port in range(base, base + 17):
+                with socket.socket() as sock:
+                    self.assertNotEqual(sock.connect_ex(("127.0.0.1", port)), 0)

@@ -68,6 +68,38 @@ curl -fL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/ma
 
 ---
 
+## Hermes with one Ollama model per GPU
+
+From a checkout, run the following on a Linux NVIDIA host with Hermes Agent,
+Ollama, Python 3 and a working NVIDIA driver already installed:
+
+```bash
+./hermes-local --ollama-fleet qwen3.8:27b --gpus 16
+```
+
+The installed `hermes-local` command accepts the same arguments. Omit
+`--gpus` to use up to 16 visible cards (minimum two). To pick the devices,
+set `CUDA_VISIBLE_DEVICES` to comma-separated GPU indices or full UUIDs.
+The last selected card serves smart approvals directly. The remaining cards
+serve coding requests through the bundled least-busy router. A 16-card run
+allows 14 parallel children plus the parent and one dedicated reviewer.
+With two cards the parent and child share the coding worker. Bursts of
+approvals still queue on the reviewer. Use `--approval-model TAG` for a faster
+reviewer or one that returns a verdict without spending its budget on reasoning.
+
+The launcher starts one single-slot Ollama daemon per card, pulls missing tags
+into the normal Ollama model store, and checks full GPU residency before
+launching Hermes. Context defaults to 65536 tokens. Hermes requires at least 64000. Use `--context N` to change
+it. Ports are loopback only, starting at 19280, with the router immediately
+after the workers. Choose another range with `--port-base`.
+
+The fleet session uses a private temporary `HERMES_HOME` with filesystem
+checkpoints disabled. Session history can contain file contents while running.
+Exiting the launcher normally removes this home and stops its workers. An
+uncatchable kill or machine crash can leave state behind. Ollama model weights
+and per-port daemon logs persist. Use `--log-dir DIR` to choose the log location.
+Project edits persist in the working directory. Pass `--tui` for the Hermes TUI.
+
 ## Data Storage
 
 | Environment variable | Default | Contents |

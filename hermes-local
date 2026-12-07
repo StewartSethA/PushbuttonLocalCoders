@@ -40,6 +40,7 @@ have_cmd() { command -v "$1" >/dev/null 2>&1; }
 usage() {
 cat <<'EOF'
 Usage:
+  hermes-local --ollama-fleet [MODEL] [--gpus N] [--help]
   hermes-local [MODEL [MODEL [MODEL [MODEL]]]] [options]
 
 Models use the same positional mapping as claude-local:
@@ -532,6 +533,12 @@ launch_hermes() {
         *) die "unknown UI mode: $UI" ;;
     esac
 }
+
+# Fleet mode has its own Ollama-only options and does not provision llama.cpp.
+if [[ ${1:-} == --ollama-fleet ]]; then
+    shift
+    exec python3 "$ROOT/lib/hermes_ollama_fleet.py" "$@"
+fi
 
 while (($#)); do
     case "$1" in
