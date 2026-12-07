@@ -235,6 +235,13 @@ def memory_estimate(profile, capacity: dict) -> dict:
                 "context_tokens_total": tokens, "kv_precision_multiplier": ratio,
                 "note": "No usable architecture data; validate actual allocation at startup."}
     kv_mib = tokens * per_token / 2**20
+    # Gemma 4 has a mixture of global and sliding-window attention. Budget
+    # every slot's local KV including batch and padding (not just the 1K window).
+    sliding_layers = getattr(profile, "sliding_layers", 0)
+    if sliding_layers:
+        sliding_tokens = min(context, profile.sliding_window + 2 * max(profile.batch, 2048)) * capacity["slots"]
+        kv_mib += (sliding_tokens * sliding_layers * profile.sliding_kv_width
+                   * (KV_TYPES[k] + KV_TYPES[v]) / 2**20)
     overhead_mib = GPU_RUNTIME_OVERHEAD_MIB
     if getattr(profile, "attention_layers", None) == 0 or any(
             "recurrent" in note.lower() for note in getattr(profile, "architecture_notes", ())):
@@ -253,6 +260,13 @@ def memory_estimate(profile, capacity: dict) -> dict:
                 "effective_bits_per_weight": cpu_platform.quant_bpw(profile.quant),
                 "quantization_overhead_mib": math.ceil(weights_mib - nominal * 1024),
             }
+    # Qwen4's full artifact includes a very large CPU/disk lookup table.
+    # Only curated lazy-load profiles may use a separate GPU-resident estimate.
+    # Disk/download and CPU placement continue to use the full catalog size.
+    resident = getattr(profile, "gpu_weight_mib", None)
+    if resident is not None:
+        weight_details["download_weights_mib"] = math.ceil(weights_mib)
+        weights_mib, source = resident, "curated-lazy-resident-estimate"
     overhead_mib += weights_mib * (WEIGHT_MARGIN - 1)
     overhead_mib = capacity.get("margin", overhead_mib)
     base_mib = weights_mib + overhead_mib

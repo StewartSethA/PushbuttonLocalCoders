@@ -102,6 +102,11 @@ class Profile:
     kv_value_width: int | None = None
     architecture_source: str = ""
     architecture_notes: tuple[str, ...] = ()
+    # Curated GPU-only memory assumptions; CPU planning still charges complete files.
+    sliding_layers: int = 0
+    sliding_kv_width: int = 0
+    sliding_window: int = 0
+    gpu_weight_mib: float | None = None
 
     @property
     def hf_spec(self) -> str:
@@ -109,6 +114,22 @@ class Profile:
 
 
 ALIASES = {
+    "gemma4:26b": "gemma4:26b",
+    "gemma4:26b-a4b": "gemma4:26b",
+    "gemma4-26b": "gemma4:26b",
+    "gemma-4-26b-a4b": "gemma4:26b",
+    "gemma4-26b-a4b": "gemma4:26b",
+    "gemma-4:26b": "gemma4:26b",
+    "gemma4:12b": "gemma4:12b",
+    "gemma4-12b": "gemma4:12b",
+    "gemma-4-12b": "gemma4:12b",
+    "gemma-4:12b": "gemma4:12b",
+    "qwen4:35b-a3b": "qwen4:35b-a3b",
+    "qwen4:35b": "qwen4:35b-a3b",
+    "qwen4-35b": "qwen4:35b-a3b",
+    "qwen4-35b-a3b": "qwen4:35b-a3b",
+    "qwen4": "qwen4:35b-a3b",
+    "q4": "qwen4:35b-a3b",
     "ornith-1.5:9b": "ornith-1.5:9b", "ornith": "ornith-1.5:9b",
     "ornith-1.5": "ornith-1.5:9b", "ornith-9b": "ornith-1.5:9b",
     "ornith-1.5-9b": "ornith-1.5:9b",
@@ -133,6 +154,21 @@ ALIASES = {
 # quant, compute buffers, and a modest CUDA safety margin. Profiles are ordered
 # best quality first. Values are conservative planning envelopes, not promises.
 PROFILES: dict[str, tuple[Profile, ...]] = {
+    "gemma4:26b": (
+        Profile("gemma4:26b", "Gemma 4 26B-A4B IT", "bartowski/google_gemma-4-26B-A4B-it-GGUF", "Q6_K", 34816, 98, native_context=262144, kv_k="q8_0", kv_v="q8_0", attention_layers=5, kv_width=1024, sliding_layers=25, sliding_kv_width=2048, sliding_window=1024, architecture_source="vendor-config:google/gemma-4-26B-A4B-it", architecture_notes=("SWA cache includes window, batch and allocator padding; full-attention layers counted separately",), note="Text-only RAG/chat; stock upstream llama.cpp; SWA estimated"),
+        Profile("gemma4:26b", "Gemma 4 26B-A4B IT", "bartowski/google_gemma-4-26B-A4B-it-GGUF", "Q5_K_M", 30720, 97, native_context=262144, kv_k="q8_0", kv_v="q8_0", attention_layers=5, kv_width=1024, sliding_layers=25, sliding_kv_width=2048, sliding_window=1024, architecture_source="vendor-config:google/gemma-4-26B-A4B-it", architecture_notes=("SWA cache includes window, batch and allocator padding; full-attention layers counted separately",), note="Text-only RAG/chat; stock upstream llama.cpp; SWA estimated"),
+        Profile("gemma4:26b", "Gemma 4 26B-A4B IT", "bartowski/google_gemma-4-26B-A4B-it-GGUF", "Q4_K_M", 28672, 95, native_context=262144, kv_k="q8_0", kv_v="q8_0", attention_layers=5, kv_width=1024, sliding_layers=25, sliding_kv_width=2048, sliding_window=1024, architecture_source="vendor-config:google/gemma-4-26B-A4B-it", architecture_notes=("SWA cache includes window, batch and allocator padding; full-attention layers counted separately",), note="Text-only RAG/chat; stock upstream llama.cpp; SWA estimated"),
+        Profile("gemma4:26b", "Gemma 4 26B-A4B IT", "bartowski/google_gemma-4-26B-A4B-it-GGUF", "Q3_K_M", 25600, 90, native_context=262144, kv_k="q8_0", kv_v="q8_0", attention_layers=5, kv_width=1024, sliding_layers=25, sliding_kv_width=2048, sliding_window=1024, architecture_source="vendor-config:google/gemma-4-26B-A4B-it", architecture_notes=("SWA cache includes window, batch and allocator padding; full-attention layers counted separately",), note="Text-only RAG/chat; stock upstream llama.cpp; SWA estimated"),
+    ),
+    "gemma4:12b": (
+        Profile("gemma4:12b", "Gemma 4 12B IT", "bartowski/gemma-4-12B-it-GGUF", "Q6_K", 22528, 98, native_context=262144, kv_k="q8_0", kv_v="q8_0", attention_layers=8, kv_width=512, sliding_layers=40, sliding_kv_width=2048, sliding_window=1024, architecture_source="vendor-config:google/gemma-4-12B-it", architecture_notes=("SWA cache includes window, batch and allocator padding; full-attention layers counted separately",), note="Text-only RAG/chat; stock upstream llama.cpp; SWA estimated"),
+        Profile("gemma4:12b", "Gemma 4 12B IT", "bartowski/gemma-4-12B-it-GGUF", "Q5_K_M", 21504, 97, native_context=262144, kv_k="q8_0", kv_v="q8_0", attention_layers=8, kv_width=512, sliding_layers=40, sliding_kv_width=2048, sliding_window=1024, architecture_source="vendor-config:google/gemma-4-12B-it", architecture_notes=("SWA cache includes window, batch and allocator padding; full-attention layers counted separately",), note="Text-only RAG/chat; stock upstream llama.cpp; SWA estimated"),
+        Profile("gemma4:12b", "Gemma 4 12B IT", "bartowski/gemma-4-12B-it-GGUF", "Q4_K_M", 20480, 95, native_context=262144, kv_k="q8_0", kv_v="q8_0", attention_layers=8, kv_width=512, sliding_layers=40, sliding_kv_width=2048, sliding_window=1024, architecture_source="vendor-config:google/gemma-4-12B-it", architecture_notes=("SWA cache includes window, batch and allocator padding; full-attention layers counted separately",), note="Text-only RAG/chat; stock upstream llama.cpp; SWA estimated"),
+    ),
+    "qwen4:35b-a3b": (
+        Profile("qwen4:35b-a3b", "Qwen4 35B-A3B", "stealth-model/Qwen4-35B-A3B-GGUF", "IQ4_XS", 43008, 95, native_context=1048576, kv_k="q8_0", kv_v="q8_0", extra_env=(("LLAMA_ARG_LAZY_MODE", "on"), ("LLAMA_ARG_LOAD_MODE", "mmap"), ("LLAMA_ARG_OVERRIDE_TENSOR", "per_layer_token_embd=CPU")), attention_layers=10, kv_width=640, gpu_weight_mib=20*1024, architecture_source="vendor-config:Qwen/Qwen4-35B-A3B", architecture_notes=("Hybrid recurrent state and indexer cache allowance; resident weight estimate assumes lazy PLE table",), note="Experimental Qwen4 (llama.cpp Dec 3 2026 or newer); PLE n-gram table lazy-loaded from disk; fast SSD required"),
+        Profile("qwen4:35b-a3b", "Qwen4 35B-A3B", "stealth-model/Qwen4-35B-A3B-GGUF", "IQ3_XXS", 39936, 90, native_context=1048576, kv_k="q8_0", kv_v="q8_0", extra_env=(("LLAMA_ARG_LAZY_MODE", "on"), ("LLAMA_ARG_LOAD_MODE", "mmap"), ("LLAMA_ARG_OVERRIDE_TENSOR", "per_layer_token_embd=CPU")), attention_layers=10, kv_width=640, gpu_weight_mib=17*1024, architecture_source="vendor-config:Qwen/Qwen4-35B-A3B", architecture_notes=("Hybrid recurrent state and indexer cache allowance; resident weight estimate assumes lazy PLE table",), note="Experimental Qwen4 (llama.cpp Dec 3 2026 or newer); PLE n-gram table lazy-loaded from disk; fast SSD required"),
+    ),
     # Catalog weights plus context/buffer overhead, rounded up to whole GiB.
     # These envelopes are planning estimates, not local allocation/speed evidence.
     "ornith-1.5:9b": (

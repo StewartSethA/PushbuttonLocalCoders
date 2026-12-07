@@ -97,8 +97,17 @@ def main():
     env=os.environ.copy()
     if gpus:env['CUDA_VISIBLE_DEVICES']=','.join(map(str,gpus))
     env.setdefault('GGML_CUDA_ENABLE_UNIFIED_MEMORY','0');env.setdefault('LLAMA_CACHE',str(pathlib.Path.home()/'.cache/pushbutton/llama'))
+    # Apply the curated lazy-loader environment to the same source used by the
+    # direct frontends. Keep arbitrary sources and CPU strategies unchanged.
+    from claude_local_plan import PROFILES
+    profile=next((p for key in ("gemma4:26b", "gemma4:12b", "qwen4:35b-a3b")
+                  for p in PROFILES[key] if p.hf_spec == a.hf_spec), None)
+    if profile is not None and not cpu:
+        env.update(dict(profile.extra_env))
     total_ctx=a.context*a.parallel
     cmd=[str(server),*model_args(a.hf_spec,env['LLAMA_CACHE']),'--alias',a.alias,'--host',a.host,'--port',str(a.port),'-ngl','999','-c',str(total_ctx),'--parallel',str(a.parallel),'--cache-type-k',a.kv_k,'--cache-type-v',a.kv_v,'-b',str(a.batch),'-ub',str(a.ubatch),'-fa','on','--jinja','--cache-prompt','--no-context-shift']
+    if profile is not None:
+        cmd.append('--no-mmproj')
     if cpu:
         import cpu_platform
         if a.cpu_strategy:strat=cpu_platform.strategy_from_dict(json.loads(a.cpu_strategy))

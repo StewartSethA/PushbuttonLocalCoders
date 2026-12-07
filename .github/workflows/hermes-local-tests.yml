@@ -7,6 +7,11 @@ on:
       - install-hermes-local.sh
       - HERMES_LOCAL.md
       - lib/claude_local_plan.py
+      - lib/pushbutton_capacity.py
+      - lib/cpu_platform.py
+      - configs/model-catalog.json
+      - tests/test_rag_models.py
+      - pushbutton-instance
       - lib/claude_local_hostcc.sh
       - .github/workflows/hermes-local-tests.yml
   push:
@@ -28,3 +33,5 @@ jobs:
         run: bash hermes-local --help >/tmp/hermes-local-help.txt && grep -q 'Hermes Desktop' /tmp/hermes-local-help.txt
       - name: Python syntax
         run: python3 -m py_compile lib/claude_local_plan.py
+      - name: RAG model planning regressions
+        run: python3 -m unittest discover -s tests -p test_rag_models.py -v
