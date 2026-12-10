@@ -177,7 +177,7 @@ start_ollama_service() {
     local attempts=0
     until curl -sf http://localhost:11434/api/tags &>/dev/null; do
         sleep 1
-        (( attempts++ ))
+        attempts=$((attempts + 1))
         if (( attempts > 30 )); then
             tui_error "Ollama did not start within 30 seconds. Check /tmp/ollama.log"
             return 1
@@ -189,7 +189,9 @@ start_ollama_service() {
 # ── Model pull ─────────────────────────────────────────────────────────────────
 pull_model() {
     local model_tag="$1"
-    if ollama list 2>/dev/null | grep -q "^${model_tag//:/\:}"; then
+    local exact_tag="$model_tag"
+    [[ "${exact_tag##*/}" == *:* ]] || exact_tag="$exact_tag:latest"
+    if ollama list 2>/dev/null | awk -v tag="$exact_tag" 'NR > 1 && $1 == tag { found=1 } END { exit !found }'; then
         tui_success "Model $model_tag already present ✓"
         return 0
     fi

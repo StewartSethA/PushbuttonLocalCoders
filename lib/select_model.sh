@@ -406,7 +406,7 @@ best_context_preset() {
     echo "$best"
 }
 
-print_model_recommendation() {
+print_model_recommendation() (
     eval "$(detect_all)"
     local quant kv_quant
     quant=$(recommend_model_quant "$INFERENCE_GB")
@@ -446,7 +446,7 @@ print_model_recommendation() {
     echo "    Ollama tag            : $orch_tag"
     echo "════════════════════════════════════════════════"
     echo ""
-}
+)
 
 persist_model_plan() {
     cat > "$MODEL_PLAN_FILE" <<EOF
@@ -511,6 +511,32 @@ describe_selected_models() {
     echo ""
 }
 
+# An explicitly requested quick model is the entire install plan. Do not
+# substitute a recommendation, download an orchestrator or ask for consent again.
+configure_explicit_quick_model() {
+    local requested="$1"
+    [[ "$requested" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./:-]*$ ]] || return 2
+    PRIMARY_CODER_MODEL="$requested"
+    PRIMARY_CODER_NAME="$requested"
+    PRIMARY_CODER_ID="$(strip_model_quant_suffix "$requested")"
+    ADDITIONAL_CODER_MODELS=""
+    DEVELOPER_MODEL="$requested"
+    DEVELOPER_MODELS="$requested"
+    ORCHESTRATOR_MODEL=""
+    SELECTED_MODEL="$requested"
+    SELECTED_MODEL_NAME="$requested"
+    # Ollama owns model quantization and native context; don't invent metadata
+    # for an arbitrary installed or registry tag.
+    MODEL_QUANT="${MODEL_QUANT:-}"
+    KV_CACHE_QUANT="${KV_CACHE_QUANT:-}"
+    TARGET_CONTEXT_LENGTH="${TARGET_CONTEXT_LENGTH:-4096}"
+    persist_model_plan
+    export PRIMARY_CODER_MODEL PRIMARY_CODER_NAME ADDITIONAL_CODER_MODELS
+    export DEVELOPER_MODEL DEVELOPER_MODELS ORCHESTRATOR_MODEL SELECTED_MODEL SELECTED_MODEL_NAME
+    export MODEL_QUANT KV_CACHE_QUANT TARGET_CONTEXT_LENGTH
+    tui_info "Explicit Ollama model: $requested (no additional models)"
+}
+
 configure_model_plan() {
     eval "$(detect_all)"
 
@@ -518,11 +544,13 @@ configure_model_plan() {
     quant=$(recommend_model_quant "$INFERENCE_GB")
     kv_quant=$(recommend_kv_quant "$INFERENCE_GB")
 
-    if [[ ! -t 0 ]]; then
-        tui_warn "Non-interactive shell detected."
-        tui_warn "Re-run in an interactive terminal or set PUSHBUTTON_ACCEPT_MODEL_PLAN=1 after reviewing the recommendation."
-        print_model_recommendation
-        [[ "${PUSHBUTTON_ACCEPT_MODEL_PLAN:-0}" == "1" ]] || return 1
+    if [[ ! -t 0 && -z "${SELECTED_MODEL:-}" ]]; then
+        if [[ "${PUSHBUTTON_ACCEPT_MODEL_PLAN:-0}" != "1" ]]; then
+            tui_warn "Non-interactive shell detected. Supply --model TAG or set PUSHBUTTON_ACCEPT_MODEL_PLAN=1 after reviewing the recommendation."
+            return 1
+        fi
+        eval "$(select_best_model "$INFERENCE_GB" "MODEL_CATALOGUE[@]" "$quant" "$kv_quant")"
+        [[ -n "$SELECTED_MODEL" ]] || { tui_error "No recommended model fits this machine."; return 1; }
     fi
 
     if [[ -z "${SELECTED_MODEL:-}" ]]; then

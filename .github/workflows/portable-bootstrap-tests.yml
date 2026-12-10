@@ -5,12 +5,16 @@ on:
       - 'install*.sh'
       - 'lib/install_ollama.sh'
       - 'tests/test_portable_bootstrap.py'
+      - 'tests/test_quick_explicit_model.py'
+      - 'lib/select_model.sh'
       - '.github/workflows/portable-bootstrap-tests.yml'
   pull_request:
     paths:
       - 'install*.sh'
       - 'lib/install_ollama.sh'
       - 'tests/test_portable_bootstrap.py'
+      - 'tests/test_quick_explicit_model.py'
+      - 'lib/select_model.sh'
       - '.github/workflows/portable-bootstrap-tests.yml'
 jobs:
   bootstrap:
@@ -26,4 +30,6 @@ jobs:
             bash -n "$script"
           done
       - name: Test real Git checkout states
-        run: python3 tests/test_portable_bootstrap.py
+        run: |
+          python3 tests/test_portable_bootstrap.py
+          python3 tests/test_quick_explicit_model.py

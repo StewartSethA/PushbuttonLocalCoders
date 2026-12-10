@@ -177,6 +177,7 @@ RUN_BENCHMARK="ask"
 BENCHMARK_CONTEXT_SWEEP="ask"
 BENCHMARK_FRAMEWORK="ollama"
 MODE_EXPLICIT=false
+MODEL_EXPLICIT=false
 
 collect_requested_models() {
     local models=()
@@ -274,7 +275,8 @@ while [[ $# -gt 0 ]]; do
         --task)            TASK="$2"             ; shift 2 ;;
         --devs)            NUM_DEVS="$2"         ; shift 2 ;;
         --interval)        MONITOR_INTERVAL="$2" ; shift 2 ;;
-        --model)           SELECTED_MODEL="$2"   ; shift 2 ;;
+        --model)           [[ $# -ge 2 && "$2" != --* && "$2" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./:-]*$ ]] || { tui_error "--model requires a valid Ollama model tag"; exit 2; }
+                           SELECTED_MODEL="$2"; MODEL_EXPLICIT=true; shift 2 ;;
         --framework)       BENCHMARK_FRAMEWORK="$2" ; shift 2 ;;
         --run-benchmark)   RUN_BENCHMARK="yes"      ; shift ;;
         --skip-benchmark)  RUN_BENCHMARK="no"       ; shift ;;
@@ -289,11 +291,15 @@ mode_quick() {
     tui_header "PushbuttonLocalCoders — Quick Setup"
 
     # 1. Detect hardware and confirm a model plan
-    print_model_recommendation
-    configure_model_plan || {
-        tui_warn "Cancelled before installing models."
-        return 0
-    }
+    if [[ "$MODEL_EXPLICIT" == true ]]; then
+        configure_explicit_quick_model "$SELECTED_MODEL" || return 1
+    else
+        print_model_recommendation
+        configure_model_plan || {
+            tui_warn "Cancelled before installing models."
+            return 1
+        }
+    fi
 
     tui_info "Primary coder: $PRIMARY_CODER_MODEL"
 
@@ -305,13 +311,17 @@ mode_quick() {
     setup_ollama "${requested_models[@]}"
 
     # 3. Record estimated vs actual PP/TG
-    benchmark_selected_models "${requested_models[@]}"
+    if [[ "$MODEL_EXPLICIT" != true && "$RUN_BENCHMARK" != no ]]; then
+        benchmark_selected_models "${requested_models[@]}"
+    fi
 
     # 4. Install Claude CLI
     setup_claude
 
     # 5. Offer a quick speed benchmark and persist the runtime profile
-    maybe_run_post_setup_benchmark "$SELECTED_MODEL" "$BENCHMARK_FRAMEWORK" "$RUN_BENCHMARK" "$BENCHMARK_CONTEXT_SWEEP"
+    if [[ "$MODEL_EXPLICIT" != true || "$RUN_BENCHMARK" == yes ]]; then
+        maybe_run_post_setup_benchmark "$SELECTED_MODEL" "$BENCHMARK_FRAMEWORK" "$RUN_BENCHMARK" "$BENCHMARK_CONTEXT_SWEEP"
+    fi
 
     tui_header "Setup Complete"
     echo ""

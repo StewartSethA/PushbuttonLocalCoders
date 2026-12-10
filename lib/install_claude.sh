@@ -220,7 +220,7 @@ start_local_claude_gateway() {
             local shutdown_attempts=0
             while kill -0 "$existing_pid" 2>/dev/null; do
                 sleep 1
-                (( shutdown_attempts++ ))
+                shutdown_attempts=$((shutdown_attempts + 1))
                 if (( shutdown_attempts > 5 )); then
                     tui_warn "Timed out waiting for the previous LiteLLM bridge to stop."
                     break
@@ -238,7 +238,7 @@ start_local_claude_gateway() {
     local attempts=0
     until curl -sf "$base_url/health/liveliness" &>/dev/null || curl -sf "$base_url/health" &>/dev/null; do
         sleep 1
-        (( attempts++ ))
+        attempts=$((attempts + 1))
         if (( attempts > 30 )); then
             tui_warn "Local Claude Code gateway did not start. Check $log_file"
             return 1
