@@ -119,7 +119,7 @@ ensure_ollama_installed() {
 
     if command -v ollama &>/dev/null; then
         local current_ver
-        current_ver=$(ollama --version 2>/dev/null | grep -oP '\d+\.\d+\.\d+' | head -1 || echo "0.0.0")
+        current_ver=$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "0.0.0")
         if version_gte "$current_ver" "$OLLAMA_MIN_VERSION"; then
             tui_success "Ollama $current_ver already installed ✓"
             return 0

@@ -1,0 +1,29 @@
+name: Portable bootstrap tests
+on:
+  push:
+    paths:
+      - 'install*.sh'
+      - 'lib/install_ollama.sh'
+      - 'tests/test_portable_bootstrap.py'
+      - '.github/workflows/portable-bootstrap-tests.yml'
+  pull_request:
+    paths:
+      - 'install*.sh'
+      - 'lib/install_ollama.sh'
+      - 'tests/test_portable_bootstrap.py'
+      - '.github/workflows/portable-bootstrap-tests.yml'
+jobs:
+  bootstrap:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check shell syntax
+        run: |
+          for script in install.sh install-claude-local.sh install-hermes-local.sh install-coder-local.sh lib/install_ollama.sh; do
+            bash -n "$script"
+          done
+      - name: Test real Git checkout states
+        run: python3 tests/test_portable_bootstrap.py
