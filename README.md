@@ -93,7 +93,8 @@ provisioning and selects a working Ollama binary. Updates are installed under
 `~/.local/share/pushbutton/ollama` (override with `OLLAMA_FLEET_INSTALL_DIR`)
 without sudo, systemd changes, or replacing shared binaries. A failed online
 version check reuses a working installed version; `--ollama-no-update` skips
-checking when a working binary exists. The NVIDIA driver must already be
+checking when a working binary exists. The general Linux quick installer uses the same rootless Ollama provisioner
+and starts a user-owned daemon if no configured endpoint is running. The NVIDIA driver must already be
 accessible to the current user. A missing decompressor may require Python pip
 to install a private zstandard dependency.
 

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from urllib.request import Request, urlopen
+from contextlib import redirect_stdout
 
 RELEASE_API = "https://api.github.com/repos/ollama/ollama/releases/latest"
 
@@ -28,7 +29,7 @@ def writable_directory(path):
 
 
 def version(text):
-    matches = re.findall(r"\b(\d+)\.(\d+)\.(\d+)\b", text)
+    matches = re.findall(r"\bv?(\d+)\.(\d+)\.(\d+)\b", text)
     return tuple(map(int, matches[-1])) if matches else None
 
 
@@ -173,3 +174,14 @@ def ensure_ollama(no_update=False):
         if binary_version(private) and binary_version(private) >= wanted:
             return str(private.resolve())
         return str(provision(root, release))
+
+
+if __name__ == "__main__":
+    # Shell callers capture exactly one executable path. Keep diagnostics visible.
+    try:
+        with redirect_stdout(sys.stderr):
+            binary = ensure_ollama(no_update="--no-update" in sys.argv[1:])
+        print(binary)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"Ollama provisioning failed: {exc}", file=sys.stderr)
+        sys.exit(1)

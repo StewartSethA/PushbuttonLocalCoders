@@ -10,6 +10,10 @@ import ollama_user_install as install
 
 
 class UserInstallTests(unittest.TestCase):
+    def test_release_tag_version(self):
+        self.assertEqual(install.version("v0.40.21"), (0, 40, 21))
+        self.assertEqual(install.version("Warning: client version is 0.40.21"), (0, 40, 21))
+
     def test_actual_write_access(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "models"

@@ -6,6 +6,8 @@ on:
       - hermes-local
       - lib/hermes_ollama_fleet.py
       - lib/ollama_user_install.py
+      - lib/install_ollama.sh
+      - tests/test_install_ollama.sh
       - tests/test_hermes_fleet.py
       - tests/test_ollama_user_install.py
       - install-hermes-local.sh
@@ -23,6 +25,8 @@ on:
       - hermes-local
       - lib/hermes_ollama_fleet.py
       - lib/ollama_user_install.py
+      - lib/install_ollama.sh
+      - tests/test_install_ollama.sh
       - tests/test_hermes_fleet.py
       - tests/test_ollama_user_install.py
       - install-hermes-local.sh
@@ -47,3 +51,4 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p test_ollama_user_install.py -v
           python3 -m unittest discover -s tests -p test_hermes_fleet.py -v
+          bash tests/test_install_ollama.sh

@@ -4,6 +4,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OLLAMA_INSTALL_LIB="$SCRIPT_DIR"
 source "$SCRIPT_DIR/detect_hardware.sh"
 source "$SCRIPT_DIR/tui.sh"
 
@@ -82,15 +83,19 @@ version_gte() {
 
 # ── Installation ───────────────────────────────────────────────────────────────
 install_ollama_linux() {
-    tui_step "Installing Ollama for Linux…"
-    if command -v curl &>/dev/null; then
-        curl -fsSL https://ollama.com/install.sh | sh
-    elif command -v wget &>/dev/null; then
-        wget -qO- https://ollama.com/install.sh | sh
-    else
-        tui_error "Neither curl nor wget found. Please install one and retry."
+    local executable
+    command -v python3 >/dev/null 2>&1 || {
+        tui_error "Python 3 is required for user-local Ollama installation."
+        return 1
+    }
+    # Official release archive, installed in the user's writable prefix.
+    # Never invoke Ollama's system installer or request elevated privileges.
+    if ! executable="$(python3 "$OLLAMA_INSTALL_LIB/ollama_user_install.py")"; then
         return 1
     fi
+    [[ -x "$executable" ]] || { tui_error "No working Ollama executable: $executable"; return 1; }
+    export PATH="$(dirname "$executable"):$PATH"
+    hash -r
 }
 
 install_ollama_mac() {
@@ -117,6 +122,12 @@ ensure_ollama_installed() {
     local os
     os=$(detect_os)
 
+    if [[ "$os" == linux ]]; then
+        install_ollama_linux || return 1
+        tui_success "User-accessible Ollama ready"
+        return 0
+    fi
+
     if command -v ollama &>/dev/null; then
         local current_ver
         current_ver=$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "0.0.0")
@@ -140,50 +151,35 @@ ensure_ollama_installed() {
 
 # ── Service management ─────────────────────────────────────────────────────────
 start_ollama_service() {
-    local os
-    os=$(detect_os)
-
-    # Check if already running
-    if curl -sf http://localhost:11434/api/tags &>/dev/null; then
-        tui_success "Ollama service already running ✓"
+    local endpoint logdir logfile attempts=0
+    endpoint="$(ollama_api_base)"
+    if curl -sf --max-time 3 "$endpoint/api/tags" &>/dev/null; then
+        tui_success "Ollama service already running"
         return 0
     fi
-
-    case "$os" in
-        linux)
-            if systemctl is-enabled --quiet ollama 2>/dev/null; then
-                sudo systemctl start ollama
-            else
-                nohup ollama serve &>/tmp/ollama.log &
-                disown
-            fi
-            ;;
-        mac)
-            # Ollama.app auto-starts; if using brew service:
-            if command -v brew &>/dev/null; then
-                brew services start ollama 2>/dev/null || nohup ollama serve &>/tmp/ollama.log & disown
-            else
-                open -a Ollama 2>/dev/null || nohup ollama serve &>/tmp/ollama.log & disown
-            fi
-            ;;
-        *)
-            nohup ollama serve &>/tmp/ollama.log &
-            disown
-            ;;
-    esac
-
-    # Wait for API to become available (up to 30 s)
-    tui_step "Waiting for Ollama service…"
-    local attempts=0
-    until curl -sf http://localhost:11434/api/tags &>/dev/null; do
+    # No systemctl, sudo, or shared log files. The daemon runs as this user.
+    logdir="${OLLAMA_LOCAL_LOG_DIR:-$HOME/.local/share/pushbutton/ollama/logs}"
+    mkdir -p "$logdir" || return 1
+    logfile="$logdir/serve.log"
+    (umask 077; : >> "$logfile") || return 1
+    export OLLAMA_HOST="$endpoint"
+    nohup ollama serve >>"$logfile" 2>&1 &
+    local pid=$!
+    disown "$pid" 2>/dev/null || true
+    tui_step "Waiting for user-owned Ollama service..."
+    until curl -sf --max-time 3 "$endpoint/api/tags" &>/dev/null; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            tui_error "Ollama exited during startup. See $logfile"
+            return 1
+        fi
         sleep 1
         attempts=$((attempts + 1))
         if (( attempts > 30 )); then
-            tui_error "Ollama did not start within 30 seconds. Check /tmp/ollama.log"
+            tui_error "Ollama did not start within 30 seconds. See $logfile"
             return 1
         fi
     done
-    tui_success "Ollama service running ✓"
+    tui_success "Ollama service running"
 }
 
 # ── Model pull ─────────────────────────────────────────────────────────────────
@@ -197,7 +193,7 @@ pull_model() {
     fi
 
     tui_step "Pulling model: $model_tag (this may take a while)…"
-    ollama pull "$model_tag"
+    ollama pull "$model_tag" || return 1
     tui_success "Model $model_tag pulled ✓"
 }
 
@@ -209,12 +205,12 @@ setup_ollama() {
         return $?
     fi
 
-    ensure_ollama_installed
-    start_ollama_service
+    ensure_ollama_installed || return 1
+    start_ollama_service || return 1
     local model_tag
     for model_tag in "${model_tags[@]}"; do
         [[ -z "$model_tag" ]] && continue
-        pull_model "$model_tag"
+        pull_model "$model_tag" || return 1
     done
 }
 
