@@ -15,6 +15,7 @@ import time
 from urllib.request import urlopen, Request
 
 from coder_local_lb import Handler, Pool, ThreadingHTTPServer
+from ollama_user_install import ensure_ollama, writable_directory
 
 
 def api(url, path, data=None, timeout=5):
@@ -34,7 +35,7 @@ def stop(process):
             process.wait()
 
 
-def start_worker(stack, gpu, port, model, context, logdir):
+def start_worker(stack, gpu, port, model, context, logdir, ollama):
     url = f"http://127.0.0.1:{port}"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, OLLAMA_HOST=url,
                OLLAMA_CONTEXT_LENGTH=str(context), OLLAMA_NUM_PARALLEL="1",
@@ -42,7 +43,7 @@ def start_worker(stack, gpu, port, model, context, logdir):
     logpath = logdir / f"ollama-{port}.log"
     print(f"Starting {gpu} at {url} (log {logpath})", flush=True)
     log = stack.enter_context(logpath.open("ab"))
-    daemon = subprocess.Popen(["ollama", "serve"], env=env, stdout=log, stderr=log)
+    daemon = subprocess.Popen([ollama, "serve"], env=env, stdout=log, stderr=log)
     stack.callback(stop, daemon)
     for _ in range(120):
         if daemon.poll() is not None:
@@ -56,7 +57,7 @@ def start_worker(stack, gpu, port, model, context, logdir):
         raise RuntimeError(f"Ollama did not become ready. See {logpath}")
     names = {m["name"] for m in api(url, "/api/tags")["models"]}
     if model not in names and model + ":latest" not in names:
-        subprocess.run(["ollama", "pull", model], env=env, check=True)
+        subprocess.run([ollama, "pull", model], env=env, check=True)
     api(url, "/api/generate", {"model": model, "keep_alive": -1, "options": {"num_ctx": context}}, timeout=300)
     loaded = api(url, "/api/ps")["models"]
     worker = next((m for m in loaded if m["name"] in (model, model + ":latest")), None)
@@ -70,7 +71,7 @@ def start_worker(stack, gpu, port, model, context, logdir):
 
 
 def run(args, stack):
-    for name in ("ollama", "hermes", "nvidia-smi"):
+    for name in ("hermes", "nvidia-smi"):
         if not shutil.which(name):
             raise RuntimeError(f"Install {name} and put it on PATH before starting the fleet.")
     devices = subprocess.check_output(
@@ -98,13 +99,19 @@ def run(args, stack):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", port))
 
+    # Check actual filesystem access before any model downloads. The fleet
+    # never needs to elevate privileges or replace a system Ollama daemon.
+    logdir = writable_directory(args.log_dir)
+    models = writable_directory(os.environ.get("OLLAMA_MODELS", str(Path.home() / ".ollama/models")))
+    os.environ["OLLAMA_MODELS"] = str(models)
+    print(f"Permissions OK: UID {os.geteuid()}, {count} visible NVIDIA GPUs; "
+          f"writable models={models}, logs={logdir}.", flush=True)
+    ollama = ensure_ollama(no_update=args.ollama_no_update)
     home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pushbutton-hermes-")))
-    logdir = args.log_dir.expanduser()
-    logdir.mkdir(parents=True, exist_ok=True, mode=0o700)
     urls = []
     for i, gpu in enumerate(devices[:count]):
         model = args.approval_model if i == count - 1 else args.model
-        urls.append(start_worker(stack, gpu, args.port_base + i, model, args.context, logdir))
+        urls.append(start_worker(stack, gpu, args.port_base + i, model, args.context, logdir, ollama))
     approval_url = urls.pop()
     router = ThreadingHTTPServer(("127.0.0.1", args.port_base + count), Handler)
     stack.callback(router.server_close)
@@ -144,6 +151,8 @@ def main():
     parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get(
         "CLAUDE_LOCAL_STATE", "~/.local/share/pushbutton/claude-local")) / "hermes-fleet-logs")
     parser.add_argument("--tui", action="store_true")
+    parser.add_argument("--ollama-no-update", action="store_true",
+                        help="reuse a working installed Ollama without checking releases (install if absent)")
     args = parser.parse_args()
     if args.context < 64000:
         parser.error("Hermes requires --context of at least 64000 tokens")

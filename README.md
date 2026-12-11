@@ -71,7 +71,8 @@ curl -fL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/ma
 ## Hermes with one Ollama model per GPU
 
 From a checkout, run the following on a Linux NVIDIA host with Hermes Agent,
-Ollama, Python 3 and a working NVIDIA driver already installed:
+Python 3, a working NVIDIA driver and Hermes Agent already installed. Ollama is
+provisioned automatically if missing, and checked against the latest stable release:
 
 ```bash
 ./hermes-local --ollama-fleet qwen3.8:27b --gpus 16
@@ -86,6 +87,15 @@ allows 14 parallel children plus the parent and one dedicated reviewer.
 With two cards the parent and child share the coding worker. Bursts of
 approvals still queue on the reviewer. Use `--approval-model TAG` for a faster
 reviewer or one that returns a verdict without spending its budget on reasoning.
+
+The fleet checks actual write access to its model and log directories before
+provisioning and selects a working Ollama binary. Updates are installed under
+`~/.local/share/pushbutton/ollama` (override with `OLLAMA_FLEET_INSTALL_DIR`)
+without sudo, systemd changes, or replacing shared binaries. A failed online
+version check reuses a working installed version; `--ollama-no-update` skips
+checking when a working binary exists. The NVIDIA driver must already be
+accessible to the current user. A missing decompressor may require Python pip
+to install a private zstandard dependency.
 
 The launcher starts one single-slot Ollama daemon per card, pulls missing tags
 into the normal Ollama model store, and checks full GPU residency before

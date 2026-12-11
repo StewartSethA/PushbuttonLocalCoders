@@ -21,7 +21,10 @@ class FleetTest(unittest.TestCase):
 
             executable("nvidia-smi", "for i in range(16): print('GPU-' + str(i))")
             executable("ollama", """
-import json, os
+import json, os, sys
+if "--version" in sys.argv:
+    print("ollama version is 0.40.21")
+    sys.exit(0)
 from http.server import BaseHTTPRequestHandler, HTTPServer
 class Worker(BaseHTTPRequestHandler):
     def reply(self, data):
@@ -56,7 +59,8 @@ assert query(config["auxiliary"]["approval"]["base_url"]) == "GPU-15"
 Path(os.environ["REPORT"]).write_text(str(home))
 """)
             env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
-                       REPORT=str(root / "report"))
+                       REPORT=str(root / "report"), OLLAMA_MODELS=str(root / "models"),
+                       OLLAMA_FLEET_INSTALL_DIR=str(root / "ollama-install"))
             env.pop("CUDA_VISIBLE_DEVICES", None)
             # Find a contiguous free range for 16 workers and their router.
             for base in range(32000, 60000, 17):
@@ -75,7 +79,7 @@ Path(os.environ["REPORT"]).write_text(str(home))
             else:
                 self.fail("No free port range")
             subprocess.run([ROOT / "hermes-local", "--ollama-fleet", "--port-base",
-                            str(base), "--log-dir", str(root / "logs")],
+                            str(base), "--log-dir", str(root / "logs"), "--ollama-no-update"],
                            env=env, check=True, timeout=60)
             self.assertFalse(Path((root / "report").read_text()).exists())
             for port in range(base, base + 17):

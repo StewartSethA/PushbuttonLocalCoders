@@ -4,6 +4,10 @@ on:
   pull_request:
     paths:
       - hermes-local
+      - lib/hermes_ollama_fleet.py
+      - lib/ollama_user_install.py
+      - tests/test_hermes_fleet.py
+      - tests/test_ollama_user_install.py
       - install-hermes-local.sh
       - HERMES_LOCAL.md
       - lib/claude_local_plan.py
@@ -17,6 +21,10 @@ on:
   push:
     paths:
       - hermes-local
+      - lib/hermes_ollama_fleet.py
+      - lib/ollama_user_install.py
+      - tests/test_hermes_fleet.py
+      - tests/test_ollama_user_install.py
       - install-hermes-local.sh
       - lib/claude_local_plan.py
       - lib/claude_local_hostcc.sh
@@ -35,3 +43,7 @@ jobs:
         run: python3 -m py_compile lib/claude_local_plan.py
       - name: RAG model planning regressions
         run: python3 -m unittest discover -s tests -p test_rag_models.py -v
+      - name: Ollama fleet and rootless provisioning
+        run: |
+          python3 -m unittest discover -s tests -p test_ollama_user_install.py -v
+          python3 -m unittest discover -s tests -p test_hermes_fleet.py -v
