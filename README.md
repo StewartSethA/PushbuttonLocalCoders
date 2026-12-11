@@ -108,10 +108,13 @@ including CPU. The isolated quick daemon is stopped on installer exit.
 Use the Hermes fleet below for 16 independently served GPUs.
 
 The bare `qwen4` alias (also the fleet default when no model is supplied)
-selects `fabricaai/qwen4-gsq:iq3_s-bf16`, a third-party Ollama packaging of
-ISTA-DASLab's 3.50-bpw GSQ-RCO IQ3_S weights and BF16 Engram. The published
-3.25-bpw IQ3_XXS split GGUF is not the same artifact and is not yet imported
-by this fleet. Use `qwen4:latest` to explicitly request the stock Ollama tag.
+selects `fabricaai/qwen4-unsloth:ud-iq3_s-q8`, a third-party Ollama packaging
+of Unsloth's UD-IQ3_S core and Q8_0 Engram (~40 GB total, ~18 GB GPU weights).
+All workers share the same model store; this is one download, not 16.
+The former ~57 GB BF16 Engram build is available only by explicitly requesting
+`fabricaai/qwen4-gsq:iq3_s-bf16`. ISTA's 3.25-bpw IQ3_XXS + Q8_0 split GGUF
+(~37 GB) is not yet imported by this fleet. Use `qwen4:latest` to explicitly
+request the stock Ollama tag.
 Qwen4 uses Q8_0 KV cache and host-mapped Engram; verification requires fresh
 runner logs proving all layers are on GPU rather than comparing total bytes
 to VRAM bytes. The default is a quality/fit choice, not a measured fastest

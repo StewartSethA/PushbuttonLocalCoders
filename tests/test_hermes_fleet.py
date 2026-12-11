@@ -16,7 +16,8 @@ import hermes_ollama_fleet as fleet
 
 class FleetTest(unittest.TestCase):
     def test_qwen4_alias_and_explicit_tags(self):
-        self.assertEqual(fleet.resolve_fleet_model("qwen4"), fleet.QWEN4_FLEET_DEFAULT)
+        self.assertEqual(fleet.resolve_fleet_model("qwen4"), "fabricaai/qwen4-unsloth:ud-iq3_s-q8")
+        self.assertEqual(fleet.resolve_fleet_model("fabricaai/qwen4-gsq:iq3_s-bf16"), "fabricaai/qwen4-gsq:iq3_s-bf16")
         self.assertEqual(fleet.resolve_fleet_model("qwen4:latest"), "qwen4:latest")
         self.assertEqual(fleet.resolve_fleet_model("qwen3.8:27b"), "qwen3.8:27b")
 

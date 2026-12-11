@@ -19,10 +19,10 @@ from coder_local_lb import Handler, Pool, ThreadingHTTPServer
 from ollama_user_install import ensure_ollama, writable_directory
 
 
-# The upstream qwen4:latest is a larger Q4_K_M. This published Ollama
-# packaging uses ISTA-DASLab GSQ-RCO IQ3_S with the original BF16 lookup table.
-# ISTA's 3.25-bpw IQ3_XXS is a separate split GGUF, not this registry tag.
-QWEN4_FLEET_DEFAULT = "fabricaai/qwen4-gsq:iq3_s-bf16"
+# Prefer the published 40 GB Q8_0 Engram build over the 57 GB BF16 build.
+# The smaller ISTA 3.25-bpw IQ3_XXS + Q8_0 combination is a separate split
+# GGUF, not a verified Ollama registry tag. Keep explicit tags untouched.
+QWEN4_FLEET_DEFAULT = "fabricaai/qwen4-unsloth:ud-iq3_s-q8"
 
 
 def resolve_fleet_model(model):
@@ -254,7 +254,7 @@ def run(args, stack):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", nargs="?", default="qwen4", help="model tag (default: qwen4, resolves to ISTA GSQ-RCO IQ3_S)")
+    parser.add_argument("model", nargs="?", default="qwen4", help="model tag (default: qwen4, resolves to Unsloth UD-IQ3_S + Q8_0 Engram)")
     parser.add_argument("--gpus", type=int, help="total GPU count, including the reviewer (default: up to 16 visible GPUs)")
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
     parser.add_argument("--context", type=int, default=65536)
@@ -271,7 +271,7 @@ def main():
     args.model = resolve_fleet_model(args.model)
     args.approval_model = resolve_fleet_model(args.approval_model or args.model)
     if requested != args.model:
-        print(f"Qwen4 fleet default: {args.model} (ISTA GSQ-RCO 3.50 bpw, BF16 Engram).", flush=True)
+        print(f"Qwen4 fleet default: {args.model} (Unsloth UD-IQ3_S, Q8_0 Engram, approximately 40 GB shared download).", flush=True)
     def interrupted(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
