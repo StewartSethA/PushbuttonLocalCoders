@@ -37,6 +37,13 @@ class Worker(BaseHTTPRequestHandler):
         self.reply({"models": [{"name": "qwen3.8:27b", "size": 42, "size_vram": 42, "context_length": int(os.environ["OLLAMA_CONTEXT_LENGTH"])}]})
     def do_POST(self):
         assert os.environ["OLLAMA_NUM_PARALLEL"] == "1"
+        assert os.environ["OLLAMA_VULKAN"] == "0"
+        assert os.environ["GGML_VK_VISIBLE_DEVICES"] == "-1"
+        assert os.environ["OLLAMA_SCHED_SPREAD"] == "false"
+        if self.path == "/api/generate":
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert request["prompt"] and request["stream"] is False
+            assert request["options"]["num_predict"] == 1
         self.reply({"gpu": os.environ["CUDA_VISIBLE_DEVICES"]})
 HTTPServer(("127.0.0.1", int(os.environ["OLLAMA_HOST"].split(":")[-1])), Worker).serve_forever()
 """)

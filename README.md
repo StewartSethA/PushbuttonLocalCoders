@@ -98,6 +98,14 @@ and starts a user-owned daemon if no configured endpoint is running. The NVIDIA 
 accessible to the current user. A missing decompressor may require Python pip
 to install a private zstandard dependency.
 
+On hosts with at least 16 NVIDIA GPUs, the general Linux quick installer
+starts an isolated Ollama daemon rather than attaching to a potentially
+unrestricted existing local daemon. It uses one GPU by default (an explicit
+CUDA mask of up to 15 GPUs is honored) and runs an inference probe before
+opening Claude. This avoids the GGML scheduler's historical 16-backend limit
+including CPU. The isolated quick daemon is stopped on installer exit.
+Use the Hermes fleet below for 16 independently served GPUs.
+
 The launcher starts one single-slot Ollama daemon per card, pulls missing tags
 into the normal Ollama model store, and checks full GPU residency before
 launching Hermes. Context defaults to 65536 tokens. Hermes requires at least 64000. Use `--context N` to change

@@ -150,10 +150,69 @@ ensure_ollama_installed() {
 }
 
 # ── Service management ─────────────────────────────────────────────────────────
+# GGML schedulers may count CPU plus every visible GPU against a 16-backend
+# limit. Do not reuse an unverified daemon on a host with >=16 NVIDIA devices.
+# An explicitly narrow CUDA mask is honored; otherwise the quick single-agent
+# path uses one GPU. The separate fleet launcher supplies one daemon per card.
+prepare_ollama_local_endpoint() {
+    OLLAMA_PRIVATE_GPU_DAEMON=0
+    [[ "$(detect_os)" == linux ]] || return 0
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    local devices gpu count=0 mask_count=0 item
+    local -a all_devices=() selected=()
+    devices="$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null)" || return 0
+    while IFS= read -r gpu; do
+        [[ -n "$gpu" ]] && all_devices+=("$gpu")
+    done <<< "$devices"
+    count=${#all_devices[@]}
+    (( count >= 16 )) || return 0
+    if [[ "${CUDA_VISIBLE_DEVICES+x}" == x ]]; then
+        if [[ -n "$CUDA_VISIBLE_DEVICES" && "$CUDA_VISIBLE_DEVICES" != -1 ]]; then
+            IFS=, read -r -a selected <<< "$CUDA_VISIBLE_DEVICES"
+            mask_count=${#selected[@]}
+            if (( mask_count >= 16 )); then
+                export CUDA_VISIBLE_DEVICES="${selected[0]}"
+                tui_warn "CUDA mask contains $mask_count GPUs; limiting the single-agent daemon to $CUDA_VISIBLE_DEVICES to avoid GGML scheduler overflow."
+            fi
+        fi
+    else
+        export CUDA_VISIBLE_DEVICES="${all_devices[0]}"
+        tui_warn "$count NVIDIA GPUs detected; quick single-agent Ollama will use $CUDA_VISIBLE_DEVICES. Use --ollama-fleet for independent workers."
+    fi
+    export OLLAMA_VULKAN=0 GGML_VK_VISIBLE_DEVICES=-1 OLLAMA_SCHED_SPREAD=false
+    # The old daemon may have been started before the mask was set. A fresh
+    # loopback port avoids silently reconnecting to it or modifying its state.
+    local port
+    port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')" || return 1
+    export OLLAMA_HOST="http://127.0.0.1:$port"
+    OLLAMA_PRIVATE_GPU_DAEMON=1
+    tui_info "Isolated Ollama endpoint: $OLLAMA_HOST (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<none>})"
+}
+
+cleanup_private_ollama() {
+    if [[ -n "${OLLAMA_PRIVATE_GPU_PID:-}" ]]; then
+        kill "$OLLAMA_PRIVATE_GPU_PID" 2>/dev/null || true
+        wait "$OLLAMA_PRIVATE_GPU_PID" 2>/dev/null || true
+        OLLAMA_PRIVATE_GPU_PID=""
+    fi
+}
+
+probe_ollama_inference() {
+    local model="$1" endpoint payload
+    endpoint="$(ollama_api_base)"
+    payload="$(python3 -c 'import json,sys; print(json.dumps({"model":sys.argv[1],"prompt":"Hi","stream":False,"options":{"num_predict":1}}))' "$model")" || return 1
+    tui_info "Testing actual local inference for $model before agent launch..."
+    if ! curl -fsS --max-time "${OLLAMA_PROBE_TIMEOUT:-300}" -H 'Content-Type: application/json' -d "$payload" "$endpoint/api/generate" >/dev/null; then
+        tui_error "Inference probe failed for $model at $endpoint. Check the Ollama daemon log; no agent will be launched."
+        return 1
+    fi
+}
+
 start_ollama_service() {
     local endpoint logdir logfile attempts=0
+    prepare_ollama_local_endpoint || return 1
     endpoint="$(ollama_api_base)"
-    if curl -sf --max-time 3 "$endpoint/api/tags" &>/dev/null; then
+    if [[ "$OLLAMA_PRIVATE_GPU_DAEMON" == 0 ]] && curl -sf --max-time 3 "$endpoint/api/tags" &>/dev/null; then
         tui_success "Ollama service already running"
         return 0
     fi
@@ -161,11 +220,17 @@ start_ollama_service() {
     logdir="${OLLAMA_LOCAL_LOG_DIR:-$HOME/.local/share/pushbutton/ollama/logs}"
     mkdir -p "$logdir" || return 1
     logfile="$logdir/serve.log"
+    if [[ "$OLLAMA_PRIVATE_GPU_DAEMON" == 1 ]]; then logfile="$logdir/serve-${endpoint##*:}.log"; fi
     (umask 077; : >> "$logfile") || return 1
     export OLLAMA_HOST="$endpoint"
     nohup ollama serve >>"$logfile" 2>&1 &
     local pid=$!
-    disown "$pid" 2>/dev/null || true
+    if [[ "$OLLAMA_PRIVATE_GPU_DAEMON" == 1 ]]; then
+        OLLAMA_PRIVATE_GPU_PID="$pid"
+        trap cleanup_private_ollama EXIT
+    else
+        disown "$pid" 2>/dev/null || true
+    fi
     tui_step "Waiting for user-owned Ollama service..."
     until curl -sf --max-time 3 "$endpoint/api/tags" &>/dev/null; do
         if ! kill -0 "$pid" 2>/dev/null; then
@@ -179,7 +244,7 @@ start_ollama_service() {
             return 1
         fi
     done
-    tui_success "Ollama service running"
+    tui_success "Ollama service running (log: $logfile)"
 }
 
 # ── Model pull ─────────────────────────────────────────────────────────────────
@@ -211,6 +276,9 @@ setup_ollama() {
     for model_tag in "${model_tags[@]}"; do
         [[ -z "$model_tag" ]] && continue
         pull_model "$model_tag" || return 1
+        if [[ "${OLLAMA_PRIVATE_GPU_DAEMON:-0}" == 1 ]]; then
+            probe_ollama_inference "$model_tag" || return 1
+        fi
     done
 }
 

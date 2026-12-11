@@ -308,7 +308,7 @@ mode_quick() {
     while IFS= read -r model_tag; do
         [[ -n "$model_tag" ]] && requested_models+=("$model_tag")
     done < <(collect_requested_models)
-    setup_ollama "${requested_models[@]}"
+    setup_ollama "${requested_models[@]}" || return 1
 
     # 3. Record estimated vs actual PP/TG
     if [[ "$MODEL_EXPLICIT" != true && "$RUN_BENCHMARK" != no ]]; then

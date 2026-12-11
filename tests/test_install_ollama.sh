@@ -13,6 +13,35 @@ source "$ROOT/lib/install_ollama.sh"
     ensure_ollama_installed
 )
 
+# Simulate a 16-GPU machine and a stale localhost daemon.
+(
+    detect_os() { echo linux; }
+    nvidia-smi() { for i in {0..15}; do echo "GPU-$i"; done; }
+    tui_info() { :; }
+    tui_warn() { :; }
+    unset CUDA_VISIBLE_DEVICES
+    export OLLAMA_HOST=http://127.0.0.1:11437 OLLAMA_VULKAN=1
+    prepare_ollama_local_endpoint
+    [[ "$OLLAMA_PRIVATE_GPU_DAEMON" == 1 ]]
+    [[ "$CUDA_VISIBLE_DEVICES" == GPU-0 ]]
+    [[ "$OLLAMA_HOST" != http://127.0.0.1:11437 ]]
+    [[ "$OLLAMA_VULKAN" == 0 && "$GGML_VK_VISIBLE_DEVICES" == -1 ]]
+    export CUDA_VISIBLE_DEVICES=3,4
+    prepare_ollama_local_endpoint
+    [[ "$CUDA_VISIBLE_DEVICES" == 3,4 ]]
+    export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    prepare_ollama_local_endpoint
+    [[ "$CUDA_VISIBLE_DEVICES" == 0 ]]
+)
+(
+    detect_os() { echo linux; }
+    nvidia-smi() { echo GPU-0; }
+    export OLLAMA_HOST=http://127.0.0.1:11437
+    prepare_ollama_local_endpoint
+    [[ "$OLLAMA_PRIVATE_GPU_DAEMON" == 0 ]]
+    [[ "$OLLAMA_HOST" == http://127.0.0.1:11437 ]]
+)
+
 REMOTE_PAYLOAD='{"models":[{"name":"qwen3.8:27b"}]}'
 CURL_URL_FILE="$(mktemp)"
 trap 'rm -f "$CURL_URL_FILE"' EXIT

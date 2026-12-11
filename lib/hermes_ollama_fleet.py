@@ -38,6 +38,7 @@ def stop(process):
 def start_worker(stack, gpu, port, model, context, logdir, ollama):
     url = f"http://127.0.0.1:{port}"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, OLLAMA_HOST=url,
+               OLLAMA_VULKAN="0", GGML_VK_VISIBLE_DEVICES="-1", OLLAMA_SCHED_SPREAD="false",
                OLLAMA_CONTEXT_LENGTH=str(context), OLLAMA_NUM_PARALLEL="1",
                OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_KEEP_ALIVE="-1")
     logpath = logdir / f"ollama-{port}.log"
@@ -58,7 +59,13 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama):
     names = {m["name"] for m in api(url, "/api/tags")["models"]}
     if model not in names and model + ":latest" not in names:
         subprocess.run([ollama, "pull", model], env=env, check=True)
-    api(url, "/api/generate", {"model": model, "keep_alive": -1, "options": {"num_ctx": context}}, timeout=300)
+    # A load-only request does not necessarily construct the inference graph.
+    # Decode a token to catch scheduler assertions before opening the agent.
+    try:
+        api(url, "/api/generate", {"model": model, "prompt": "Hi", "stream": False,
+                                   "keep_alive": -1, "options": {"num_ctx": context, "num_predict": 1}}, timeout=300)
+    except OSError as exc:
+        raise RuntimeError(f"Inference probe failed for {model} on {gpu}. See {logpath}: {exc}") from exc
     loaded = api(url, "/api/ps")["models"]
     worker = next((m for m in loaded if m["name"] in (model, model + ":latest")), None)
     if not worker or not (worker.get("size_vram", 0) >= worker["size"] > 0):
