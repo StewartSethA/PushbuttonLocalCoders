@@ -316,7 +316,7 @@ mode_quick() {
     fi
 
     # 4. Install Claude CLI
-    setup_claude
+    setup_claude || return 1
 
     # 5. Offer a quick speed benchmark and persist the runtime profile
     if [[ "$MODEL_EXPLICIT" != true || "$RUN_BENCHMARK" == yes ]]; then
@@ -325,7 +325,7 @@ mode_quick() {
 
     tui_header "Setup Complete"
     echo ""
-    echo "  Claude Code :  ANTHROPIC_BASE_URL=http://${PUSHBUTTON_CLAUDE_GATEWAY_HOST:-127.0.0.1}:${PUSHBUTTON_CLAUDE_GATEWAY_PORT:-4000} claude --model ${PUSHBUTTON_CLAUDE_GATEWAY_MODEL:-pushbutton-local}"
+    echo "  Claude Code :  ANTHROPIC_AUTH_TOKEN=ollama ANTHROPIC_API_KEY= ANTHROPIC_BASE_URL=$(claude_ollama_base_url) claude --model $SELECTED_MODEL"
     if command -v ollama &>/dev/null; then
         echo "  Run a query :  ollama run $SELECTED_MODEL \"Write a hello world in Python\""
     else
@@ -337,7 +337,7 @@ mode_quick() {
     echo "  Runtime env :  source $RUNTIME_ENV_FILE"
     echo ""
 
-    launch_interactive_claude_session "$SELECTED_MODEL" "$PWD" || true
+    launch_interactive_claude_session "$SELECTED_MODEL" "$PWD"
 }
 
 mode_explore() {

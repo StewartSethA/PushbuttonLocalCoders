@@ -36,31 +36,22 @@ generate_local_claude_api_key() {
 
 # ── Installation ───────────────────────────────────────────────────────────────
 install_claude_cli() {
-    local os
-    os=$(detect_os)
-
-    tui_step "Installing Claude Code…"
-
-    # The official Anthropic CLI is distributed via npm
-    if ! command -v npm &>/dev/null; then
-        tui_info "npm not found — installing Node.js first…"
-        install_nodejs "$os"
-    fi
-
-    npm install -g @anthropic-ai/claude-code 2>/dev/null || true
-
-    local npm_prefix
-    npm_prefix="$(npm prefix -g 2>/dev/null || true)"
-    if [[ -n "$npm_prefix" ]]; then
-        export PATH="$npm_prefix/bin:$PATH"
-    fi
-
-    if command -v claude &>/dev/null; then
-        tui_success "Claude Code installed ✓"
+    export PATH="$HOME/.local/bin:$PATH"
+    if command -v claude >/dev/null 2>&1; then
+        tui_success "Claude Code already installed"
         return 0
     fi
-
-    tui_warn "Claude Code not found in PATH after install attempt."
+    tui_step "Installing native Claude Code..."
+    if ! curl -fsSL https://claude.ai/install.sh | bash; then
+        tui_error "Native Claude Code installation failed; see installer output above."
+        return 1
+    fi
+    hash -r
+    command -v claude >/dev/null 2>&1 || {
+        tui_error "Claude Code executable not found after installation."
+        return 1
+    }
+    tui_success "Claude Code installed"
 }
 
 install_nodejs() {
@@ -258,51 +249,59 @@ run_direct_ollama_session() {
     (cd "$session_dir" && ollama run "$model_tag" < /dev/tty > /dev/tty 2> /dev/tty)
 }
 
+# Use Ollama's native Anthropic-compatible endpoint. Do not launch a different
+# application on failure, and never route a local session to Anthropic.
+claude_ollama_base_url() {
+    local host="${OLLAMA_HOST:-http://127.0.0.1:11434}"
+    case "$host" in http://*|https://*) ;; *) host="http://$host";; esac
+    printf '%s\n' "${host%/}"
+}
+
+claude_has_controlling_tty() {
+    ( : </dev/tty >/dev/tty ) 2>/dev/null
+}
+
+run_claude_on_tty() {
+    claude "$@" </dev/tty >/dev/tty 2>/dev/tty
+}
+
 launch_interactive_claude_session() {
     local model_tag="${1:?model_tag required}"
     local session_dir="${2:-$PWD}"
-    local base_url="http://$CLAUDE_GATEWAY_HOST:$CLAUDE_GATEWAY_PORT"
-    local local_api_key
-    local_api_key="$(generate_local_claude_api_key)"
-
-    if ! command -v claude &>/dev/null; then
-        tui_warn "Claude Code is unavailable; falling back to an interactive Ollama session."
-        if [[ -r /dev/tty ]]; then
-            run_direct_ollama_session "$model_tag" "$session_dir"
-            return $?
-        fi
+    local base_url
+    base_url="$(claude_ollama_base_url)"
+    command -v claude >/dev/null 2>&1 || {
+        tui_error "Claude Code is unavailable. Install Claude Code and rerun; no Ollama chat fallback."
         return 1
-    fi
-
-    if ! [[ -r /dev/tty ]]; then
-        tui_warn "No controlling TTY found; skipping interactive Claude Code launch."
+    }
+    claude_has_controlling_tty || {
+        tui_error "Claude Code needs a controlling terminal. Run this installer from a terminal."
         return 1
-    fi
-
-    if ! start_local_claude_gateway "$model_tag"; then
-        tui_warn "Falling back to a direct interactive Ollama session."
-        run_direct_ollama_session "$model_tag" "$session_dir"
-        return $?
-    fi
-
+    }
     tui_header "Starting Claude Code"
     tui_info "Workspace: $session_dir"
-    tui_info "Model: $model_tag (via LiteLLM → Ollama bridge)"
-
+    tui_info "Model: $model_tag (native Ollama Anthropic API at $base_url)"
     (
-        cd "$session_dir"
+        cd "$session_dir" || exit 1
+        # Keep local settings/sessions separate from the user's cloud account.
+        export CLAUDE_CONFIG_DIR="${PUSHBUTTON_OLLAMA_CLAUDE_CONFIG_DIR:-$PUSHBUTTON_CONFIG_DIR/claude-ollama}"
+        mkdir -p "$CLAUDE_CONFIG_DIR" || exit 1
+        unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+        unset ANTHROPIC_CUSTOM_HEADERS
         export ANTHROPIC_BASE_URL="$base_url"
-        export ANTHROPIC_API_KEY="$local_api_key"
-        unset ANTHROPIC_AUTH_TOKEN
-        claude --model "$CLAUDE_GATEWAY_MODEL" < /dev/tty > /dev/tty 2> /dev/tty
+        export ANTHROPIC_AUTH_TOKEN=ollama
+        export ANTHROPIC_API_KEY=""
+        export ANTHROPIC_MODEL="$model_tag"
+        export ANTHROPIC_DEFAULT_HAIKU_MODEL="$model_tag"
+        export ANTHROPIC_DEFAULT_SONNET_MODEL="$model_tag"
+        export ANTHROPIC_DEFAULT_OPUS_MODEL="$model_tag"
+        export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+        run_claude_on_tty --model "$model_tag"
     )
-    return $?
 }
 
 setup_claude() {
     install_claude_cli
-    configure_claude_api_key
-    ensure_litellm_proxy || true
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

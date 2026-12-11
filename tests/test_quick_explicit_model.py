@@ -28,6 +28,7 @@ setup_ollama(){ printf 'PULL:%s\n' "$@"; }
 benchmark_selected_models(){ echo UNEXPECTED_BENCHMARK; return 91; }
 maybe_run_post_setup_benchmark(){ echo UNEXPECTED_BENCHMARK; return 91; }
 setup_claude(){ :; }
+claude_ollama_base_url(){ echo http://127.0.0.1:11434; }
 launch_interactive_claude_session(){ printf 'LAUNCH:%s\n' "$1"; }
 MODEL_EXPLICIT=true
 SELECTED_MODEL=qwen4

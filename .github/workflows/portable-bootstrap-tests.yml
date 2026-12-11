@@ -7,6 +7,8 @@ on:
       - 'tests/test_portable_bootstrap.py'
       - 'tests/test_quick_explicit_model.py'
       - 'lib/select_model.sh'
+      - 'lib/install_claude.sh'
+      - 'tests/test_native_claude_ollama.py'
       - '.github/workflows/portable-bootstrap-tests.yml'
   pull_request:
     paths:
@@ -15,6 +17,8 @@ on:
       - 'tests/test_portable_bootstrap.py'
       - 'tests/test_quick_explicit_model.py'
       - 'lib/select_model.sh'
+      - 'lib/install_claude.sh'
+      - 'tests/test_native_claude_ollama.py'
       - '.github/workflows/portable-bootstrap-tests.yml'
 jobs:
   bootstrap:
@@ -33,3 +37,4 @@ jobs:
         run: |
           python3 tests/test_portable_bootstrap.py
           python3 tests/test_quick_explicit_model.py
+          python3 tests/test_native_claude_ollama.py
