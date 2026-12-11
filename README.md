@@ -71,8 +71,9 @@ curl -fL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/ma
 ## Hermes with one Ollama model per GPU
 
 From a checkout, run the following on a Linux NVIDIA host with Hermes Agent,
-Python 3, a working NVIDIA driver and Hermes Agent already installed. Ollama is
-provisioned automatically if missing, and checked against the latest stable release:
+Python 3, Git, curl, and a working NVIDIA driver. Hermes Agent and Ollama are
+provisioned automatically if missing; Ollama is checked against the latest stable release.
+Hermes setup is non-interactive and skips browser/computer-use downloads and the login gateway service on a fresh install:
 
 ```bash
 ./hermes-local --ollama-fleet qwen3.8:27b --gpus 16

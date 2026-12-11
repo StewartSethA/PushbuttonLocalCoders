@@ -6,11 +6,53 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import hermes_ollama_fleet as fleet
 
 
 class FleetTest(unittest.TestCase):
+    def test_user_local_hermes_is_discovered_without_installing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            binary = home / ".local/bin/hermes"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            with patch.object(fleet.Path, "home", return_value=home), \
+                 patch.dict(os.environ, {"PATH": "/nonexistent", "HERMES_HOME": str(home / ".hermes")}), \
+                 patch.object(fleet.subprocess, "run") as run:
+                self.assertEqual(fleet.ensure_hermes(), str(binary))
+                run.assert_not_called()
+
+    def test_missing_hermes_bootstraps_without_interactive_setup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            binary = home / ".local/bin/hermes"
+            original_which = fleet.shutil.which
+            calls = []
+            def which(name):
+                return "/usr/bin/" + name if name in ("curl", "bash") else original_which(name)
+            def run(args, **kwargs):
+                calls.append(args)
+                self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+                if args[0] == "bash":
+                    binary.parent.mkdir(parents=True)
+                    binary.write_text("#!/bin/sh\nexit 0\n")
+                    binary.chmod(0o755)
+            with patch.object(fleet.Path, "home", return_value=home), \
+                 patch.dict(os.environ, {"PATH": "/nonexistent", "HERMES_HOME": str(home / ".hermes")}), \
+                 patch.object(fleet.shutil, "which", side_effect=which), \
+                 patch.object(fleet.subprocess, "run", side_effect=run):
+                self.assertEqual(fleet.ensure_hermes(), str(binary))
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--non-interactive", calls[1])
+            self.assertIn("--no-gateway-service", calls[1])
+            self.assertNotIn("sudo", calls[1])
+
     def test_sixteen_gpu_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -77,10 +77,48 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama):
     return url
 
 
+def ensure_hermes():
+    """Find user-local Hermes or bootstrap it without interactive setup."""
+    home = Path.home()
+    hermes_home = Path(os.environ.get("HERMES_HOME", str(home / ".hermes"))).expanduser()
+    install_dir = Path(os.environ.get("HERMES_INSTALL_DIR", str(hermes_home / "hermes-agent"))).expanduser()
+    search_dirs = (home / ".local/bin", home / ".cargo/bin", install_dir / "venv/bin",
+                   install_dir / ".venv/bin")
+    # A piped installer cannot rely on shell startup files having sourced PATH.
+    existing = os.environ.get("PATH", "").split(os.pathsep)
+    for directory in search_dirs:
+        if str(directory) not in existing:
+            existing.append(str(directory))
+    os.environ["PATH"] = os.pathsep.join(existing)
+    executable = shutil.which("hermes")
+    if executable:
+        print(f"Using Hermes Agent: {executable}", flush=True)
+        return executable
+
+    print("Hermes Agent missing; installing official CLI non-interactively as the current user.", flush=True)
+    if not shutil.which("curl") or not shutil.which("bash"):
+        raise RuntimeError("Hermes Agent installation requires curl and bash.")
+    # Official non-interactive installation does not ask for a sudo password
+    # or provider credentials. A missing system library may still require an
+    # administrator; do not start the GPU fleet if the installer fails.
+    with tempfile.TemporaryDirectory(prefix="pushbutton-hermes-install-") as tmp:
+        installer = Path(tmp) / "install.sh"
+        subprocess.run(["curl", "-fsSL", "--retry", "2",
+                        "https://hermes-agent.nousresearch.com/install.sh",
+                        "-o", str(installer)], check=True, stdin=subprocess.DEVNULL)
+        subprocess.run(["bash", str(installer), "--non-interactive",
+                        "--skip-browser", "--skip-computer-use", "--no-gateway-service"],
+                       check=True, stdin=subprocess.DEVNULL)
+    executable = shutil.which("hermes")
+    if not executable:
+        raise RuntimeError("Official Hermes installer finished, but the CLI could not be found in PATH or user install directories.")
+    print(f"Hermes Agent ready: {executable}", flush=True)
+    return executable
+
+
 def run(args, stack):
-    for name in ("hermes", "nvidia-smi"):
-        if not shutil.which(name):
-            raise RuntimeError(f"Install {name} and put it on PATH before starting the fleet.")
+    if not shutil.which("nvidia-smi"):
+        raise RuntimeError("A working NVIDIA driver and nvidia-smi are required before starting the fleet.")
     devices = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"], text=True
     ).split()
@@ -113,6 +151,7 @@ def run(args, stack):
     os.environ["OLLAMA_MODELS"] = str(models)
     print(f"Permissions OK: UID {os.geteuid()}, {count} visible NVIDIA GPUs; "
           f"writable models={models}, logs={logdir}.", flush=True)
+    hermes = ensure_hermes()
     ollama = ensure_ollama(no_update=args.ollama_no_update)
     home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pushbutton-hermes-")))
     urls = []
@@ -143,7 +182,15 @@ def run(args, stack):
                OPENAI_BASE_URL=coder_url)
     print(f"{len(urls)} coding GPU(s) at {coder_url}; approvals at {approval_url}. "
           f"Temporary Hermes state: {home}", flush=True)
-    cli = subprocess.Popen(["hermes"] + (["--tui"] if args.tui else []), env=env)
+    # The curl | bash installer owns stdin until EOF. Reattach the interactive
+    # agent to its controlling terminal rather than passing a consumed pipe.
+    tty = None
+    if not sys.stdin.isatty():
+        try:
+            tty = stack.enter_context(open("/dev/tty", "rb", buffering=0))
+        except OSError:
+            pass  # noninteractive automation/tests keep their inherited stdin
+    cli = subprocess.Popen([hermes] + (["--tui"] if args.tui else []), env=env, stdin=tty)
     stack.callback(stop, cli)
     return cli.wait()
 
