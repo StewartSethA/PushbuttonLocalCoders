@@ -76,7 +76,7 @@ provisioned automatically if missing; Ollama is checked against the latest stabl
 Hermes setup is non-interactive and skips browser/computer-use downloads and the login gateway service on a fresh install:
 
 ```bash
-./hermes-local --ollama-fleet qwen3.8:27b --gpus 16
+./hermes-local --ollama-fleet qwen4 --gpus 16
 ```
 
 The installed `hermes-local` command accepts the same arguments. Omit
@@ -106,6 +106,16 @@ CUDA mask of up to 15 GPUs is honored) and runs an inference probe before
 opening Claude. This avoids the GGML scheduler's historical 16-backend limit
 including CPU. The isolated quick daemon is stopped on installer exit.
 Use the Hermes fleet below for 16 independently served GPUs.
+
+The bare `qwen4` alias (also the fleet default when no model is supplied)
+selects `fabricaai/qwen4-gsq:iq3_s-bf16`, a third-party Ollama packaging of
+ISTA-DASLab's 3.50-bpw GSQ-RCO IQ3_S weights and BF16 Engram. The published
+3.25-bpw IQ3_XXS split GGUF is not the same artifact and is not yet imported
+by this fleet. Use `qwen4:latest` to explicitly request the stock Ollama tag.
+Qwen4 uses Q8_0 KV cache and host-mapped Engram; verification requires fresh
+runner logs proving all layers are on GPU rather than comparing total bytes
+to VRAM bytes. The default is a quality/fit choice, not a measured fastest
+quant on every GPU.
 
 The launcher starts one single-slot Ollama daemon per card, pulls missing tags
 into the normal Ollama model store, and checks full GPU residency before

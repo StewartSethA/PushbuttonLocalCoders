@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -16,6 +17,50 @@ from urllib.request import urlopen, Request
 
 from coder_local_lb import Handler, Pool, ThreadingHTTPServer
 from ollama_user_install import ensure_ollama, writable_directory
+
+
+# The upstream qwen4:latest is a larger Q4_K_M. This published Ollama
+# packaging uses ISTA-DASLab GSQ-RCO IQ3_S with the original BF16 lookup table.
+# ISTA's 3.25-bpw IQ3_XXS is a separate split GGUF, not this registry tag.
+QWEN4_FLEET_DEFAULT = "fabricaai/qwen4-gsq:iq3_s-bf16"
+
+
+def resolve_fleet_model(model):
+    # A fully qualified tag, including qwen4:latest, is always an explicit choice.
+    return QWEN4_FLEET_DEFAULT if model.lower() == "qwen4" else model
+
+
+def is_qwen4(model):
+    return bool(re.search(r"(?:^|/)qwen4(?:[-:]|$)", model.lower()))
+
+
+def current_runner_log(logpath, start):
+    with logpath.open("rb") as stream:
+        stream.seek(max(start, logpath.stat().st_size - 2 * 1024 * 1024))
+        return stream.read().decode("utf-8", errors="replace")
+
+
+def verify_gpu_residency(model, worker, log_text):
+    """Allow host lookup tables only, not CPU transformer/expert layers."""
+    if not worker or not isinstance(worker.get("size_vram"), (int, float)) or worker["size_vram"] <= 0:
+        raise RuntimeError("No GPU-resident model reported by /api/ps.")
+    if is_qwen4(model):
+        # The llama.cpp runner's layer count excludes input lookup layers.
+        # /api/ps byte ratios count the huge host-mapped engram table and
+        # cannot distinguish it from genuinely CPU-offloaded expert layers.
+        counts = re.findall(r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers\s+to\s+GPU", log_text, re.I)
+        if not counts:
+            raise RuntimeError("Cannot verify Qwen4 GPU layer residency: no fresh runner 'offloaded N/M layers to GPU' diagnostic.")
+        n, total = map(int, counts[-1])
+        if total <= 0 or n != total:
+            raise RuntimeError(f"Qwen4 has only {n}/{total} layers on GPU; transformer offload is not permitted.")
+        # A caller's inherited CPU-MoE or broad tensor override could move
+        # experts off-GPU even if all transformer blocks are assigned there.
+        # Explicitly reject CPU expert/attention offload settings below.
+        return f"{n}/{total} layers on GPU (host lookup tables permitted)"
+    if not isinstance(worker.get("size"), (int, float)) or not worker["size_vram"] >= worker["size"] > 0:
+        raise RuntimeError("Model is not fully GPU-resident.")
+    return "fully GPU-resident"
 
 
 def api(url, path, data=None, timeout=5):
@@ -41,9 +86,17 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama):
                OLLAMA_VULKAN="0", GGML_VK_VISIBLE_DEVICES="-1", OLLAMA_SCHED_SPREAD="false",
                OLLAMA_CONTEXT_LENGTH=str(context), OLLAMA_NUM_PARALLEL="1",
                OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_KEEP_ALIVE="-1")
+    if is_qwen4(model):
+        # Preserve the intended CPU/SSD input lookup only. Avoid inherited
+        # expert-offload settings and select a compact KV cache by default.
+        env.update(OLLAMA_FLASH_ATTENTION="1", OLLAMA_KV_CACHE_TYPE="q8_0",
+                   LLAMA_ARG_OVERRIDE_TENSOR="per_layer_token_embd=CPU",
+                   LLAMA_ARG_LAZY_MODE="on", LLAMA_ARG_LOAD_MODE="mmap",
+                   LLAMA_ARG_N_CPU_MOE="0", LLAMA_ARG_CPU_MOE="0")
     logpath = logdir / f"ollama-{port}.log"
     print(f"Starting {gpu} at {url} (log {logpath})", flush=True)
     log = stack.enter_context(logpath.open("ab"))
+    log_start = logpath.stat().st_size
     daemon = subprocess.Popen([ollama, "serve"], env=env, stdout=log, stderr=log)
     stack.callback(stop, daemon)
     for _ in range(120):
@@ -62,14 +115,18 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama):
     # A load-only request does not necessarily construct the inference graph.
     # Decode a token to catch scheduler assertions before opening the agent.
     try:
-        api(url, "/api/generate", {"model": model, "prompt": "Hi", "stream": False,
+        probe = api(url, "/api/generate", {"model": model, "prompt": "Hi", "stream": False,
                                    "keep_alive": -1, "options": {"num_ctx": context, "num_predict": 1}}, timeout=300)
     except OSError as exc:
         raise RuntimeError(f"Inference probe failed for {model} on {gpu}. See {logpath}: {exc}") from exc
     loaded = api(url, "/api/ps")["models"]
     worker = next((m for m in loaded if m["name"] in (model, model + ":latest")), None)
-    if not worker or not (worker.get("size_vram", 0) >= worker["size"] > 0):
-        raise RuntimeError(f"{model} did not load fully on {gpu}. Check {logpath}.")
+    try:
+        residency = verify_gpu_residency(model, worker, current_runner_log(logpath, log_start))
+    except RuntimeError as exc:
+        raise RuntimeError(f"{model} on {gpu}: {exc} See {logpath}.") from exc
+    print(f"{gpu}: {residency}; reported GPU bytes={worker.get('size_vram')}, "
+          f"total bytes={worker.get('size')}", flush=True)
     actual = worker.get("context_length")
     if not isinstance(actual, int) or actual < context:
         raise RuntimeError(f"{url}/api/ps reports context_length={actual} for {model}; "
@@ -197,7 +254,7 @@ def run(args, stack):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", nargs="?", default="qwen3.8:27b")
+    parser.add_argument("model", nargs="?", default="qwen4", help="model tag (default: qwen4, resolves to ISTA GSQ-RCO IQ3_S)")
     parser.add_argument("--gpus", type=int, help="total GPU count, including the reviewer (default: up to 16 visible GPUs)")
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
     parser.add_argument("--context", type=int, default=65536)
@@ -210,7 +267,11 @@ def main():
     args = parser.parse_args()
     if args.context < 64000:
         parser.error("Hermes requires --context of at least 64000 tokens")
-    args.approval_model = args.approval_model or args.model
+    requested = args.model
+    args.model = resolve_fleet_model(args.model)
+    args.approval_model = resolve_fleet_model(args.approval_model or args.model)
+    if requested != args.model:
+        print(f"Qwen4 fleet default: {args.model} (ISTA GSQ-RCO 3.50 bpw, BF16 Engram).", flush=True)
     def interrupted(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)

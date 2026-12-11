@@ -15,6 +15,35 @@ import hermes_ollama_fleet as fleet
 
 
 class FleetTest(unittest.TestCase):
+    def test_qwen4_alias_and_explicit_tags(self):
+        self.assertEqual(fleet.resolve_fleet_model("qwen4"), fleet.QWEN4_FLEET_DEFAULT)
+        self.assertEqual(fleet.resolve_fleet_model("qwen4:latest"), "qwen4:latest")
+        self.assertEqual(fleet.resolve_fleet_model("qwen3.8:27b"), "qwen3.8:27b")
+
+    def test_qwen4_full_layers_with_host_engram(self):
+        worker = {"size": 57_000_000_000, "size_vram": 16_000_000_000}
+        self.assertIn("42/42", fleet.verify_gpu_residency(
+            fleet.QWEN4_FLEET_DEFAULT, worker, "offloaded 42/42 layers to GPU"))
+        with self.assertRaisesRegex(RuntimeError, "only 23/42"):
+            fleet.verify_gpu_residency(fleet.QWEN4_FLEET_DEFAULT, worker,
+                "offloaded 42/42 layers to GPU\noffloaded 23/42 layers to GPU")
+        with self.assertRaisesRegex(RuntimeError, "Cannot verify"):
+            fleet.verify_gpu_residency(fleet.QWEN4_FLEET_DEFAULT, worker, "")
+        with self.assertRaisesRegex(RuntimeError, "No GPU"):
+            fleet.verify_gpu_residency(fleet.QWEN4_FLEET_DEFAULT, {"size_vram": 0},
+                                       "offloaded 42/42 layers to GPU")
+        with self.assertRaisesRegex(RuntimeError, "not fully"):
+            fleet.verify_gpu_residency("qwen3.8:27b", worker, "offloaded 42/42 layers to GPU")
+
+    def test_stale_log_does_not_certify_current_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "runner.log"
+            log.write_text("offloaded 42/42 layers to GPU\n")
+            start = log.stat().st_size
+            with log.open("a") as f:
+                f.write("current runner started\n")
+            self.assertNotIn("42/42", fleet.current_runner_log(log, start))
+
     def test_user_local_hermes_is_discovered_without_installing(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -127,7 +156,7 @@ Path(os.environ["REPORT"]).write_text(str(home))
                         sock.close()
             else:
                 self.fail("No free port range")
-            subprocess.run([ROOT / "hermes-local", "--ollama-fleet", "--port-base",
+            subprocess.run([ROOT / "hermes-local", "--ollama-fleet", "qwen3.8:27b", "--port-base",
                             str(base), "--log-dir", str(root / "logs"), "--ollama-no-update"],
                            env=env, check=True, timeout=60)
             self.assertFalse(Path((root / "report").read_text()).exists())
