@@ -481,6 +481,9 @@ def run(args, stack):
     os.environ["OLLAMA_MODELS"] = str(models)
     print(f"Permissions OK: UID {os.geteuid()}, {count} visible NVIDIA GPUs; "
           f"writable models={models}, logs={logdir}.", flush=True)
+    # Capture install ownership before replacing HERMES_HOME with session state.
+    hermes_owner = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
+    hermes_source = Path(os.environ.get("HERMES_INSTALL_DIR", str(hermes_owner / "hermes-agent"))).expanduser()
     hermes = ensure_hermes()
     arches = legacy_gpu_arches(devices[:count])
     if arches:
@@ -529,7 +532,11 @@ def run(args, stack):
         config["approvals"]["deny"] = list(dict.fromkeys(deny))
     (home / "config.yaml").write_text(json.dumps(config, indent=2))
     env = dict(os.environ, HERMES_HOME=str(home), OPENAI_API_KEY="pushbutton-local",
-               OPENAI_BASE_URL=coder_url)
+               OPENAI_BASE_URL=coder_url,
+               PUSHBUTTON_HERMES_OWNER_HOME=str(hermes_owner),
+               PUSHBUTTON_HERMES_INSTALL_DIR=str(hermes_source))
+    # Keep the helper discoverable without changing the project Python or installing packages.
+    env["PATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]), env.get("PATH", "")])
     if protect_processes and not getattr(args, "self_test", False):
         verify_process_guard(hermes, env)
     if getattr(args, "self_test", False):

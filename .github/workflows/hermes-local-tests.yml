@@ -5,6 +5,9 @@ on:
     paths:
       - hermes-local
       - lib/hermes_ollama_fleet.py
+      - hermes-python
+      - lib/hermes_runtime_python.py
+      - tests/test_hermes_runtime_python.py
       - lib/coder_local_lb.py
       - lib/hermes_fleet_bench.py
       - lib/fleet_self_test.py
@@ -41,6 +44,9 @@ on:
     paths:
       - hermes-local
       - lib/hermes_ollama_fleet.py
+      - hermes-python
+      - lib/hermes_runtime_python.py
+      - tests/test_hermes_runtime_python.py
       - lib/coder_local_lb.py
       - lib/hermes_fleet_bench.py
       - lib/fleet_self_test.py
@@ -91,6 +97,8 @@ jobs:
           bash -n install.sh lib/install_claude.sh lib/install_ollama.sh test-mac-claude.sh test-fleet.sh
           python3 -m py_compile lib/mac_claude_probe.py
           python3 -m unittest discover -s tests -p test_fleet_self_test.py -v
+          bash -n hermes-python
+          python3 -m unittest discover -s tests -p test_hermes_runtime_python.py -v
           python3 -m unittest discover -s tests -p test_ollama_parallel_probe.py -v
           python3 -m unittest discover -s tests -p test_native_claude_ollama.py -v
           bash tests/test_install_ollama.sh

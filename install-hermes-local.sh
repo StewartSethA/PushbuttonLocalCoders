@@ -121,6 +121,7 @@ pb_bootstrap() {
 install_commands() {
     mkdir -p "$HOME/.local/bin"
     ln -sfn "$DEST/hermes-local" "$HOME/.local/bin/hermes-local"
+    ln -sfn "$DEST/hermes-python" "$HOME/.local/bin/hermes-python"
     ln -sfn "$DEST/pushbutton-select" "$HOME/.local/bin/pushbutton-select"
     if (( SYSTEM_INSTALL )); then
         sudo ln -sfn "$DEST/hermes-local" /usr/local/bin/hermes-local
