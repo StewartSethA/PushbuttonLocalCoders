@@ -52,3 +52,8 @@ class LegacyTests(unittest.TestCase):
         self.assertIn("-DGGML_NATIVE=OFF", flags)
         for feature in ("AVX512_BF16", "AMX_TILE", "AMX_INT8", "AMX_BF16", "AVX_VNNI"):
             self.assertIn(f"-DGGML_{feature}=OFF", flags)
+
+    def test_source_build_embeds_release_version(self):
+        self.assertEqual(legacy.ollama_version_flag("v0.40.22"), "-DOLLAMA_VERSION=0.40.22")
+        with self.assertRaises(ValueError):
+            legacy.ollama_version_flag("main")

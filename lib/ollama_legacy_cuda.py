@@ -96,6 +96,13 @@ def build_failure_summary(logfile, start=0):
     return "\n".join(line[:240] for line in (unique or lines[-15:]))
 
 
+def ollama_version_flag(tag):
+    # Upstream defaults to 0.0.0 even when the source is a tagged checkout.
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        raise ValueError(f"Invalid Ollama release tag: {tag!r}")
+    return f"-DOLLAMA_VERSION={tag[1:]}"
+
+
 def legacy_cpu_cmake_flags():
     # Ollama's local runner requests ALL_VARIANTS by default, including
     # Sapphire Rapids (AVX512-BF16 and AMX), which GCC 9 cannot compile.
@@ -189,6 +196,7 @@ def ensure_legacy_ollama(arches, no_update=False):
                        GOTOOLCHAIN="local")
             run(["cmake", "-S", src, "-B", build,
                  "-DOLLAMA_LLAMA_BACKENDS=cuda_v12",
+                 ollama_version_flag(tag),
                  *legacy_cpu_cmake_flags(),
                  "-DCMAKE_BUILD_TYPE=Release",
                  f"-DCMAKE_CUDA_ARCHITECTURES={arch_arg}",
@@ -211,8 +219,14 @@ def ensure_legacy_ollama(arches, no_update=False):
                                           toolkit / "targets/aarch64-linux/lib" / name) if p.is_file()), None)
                 if source:
                     shutil.copy2(source.resolve(), dest)
-        if binary_version(binary) != version(tag):
-            raise RuntimeError(f"Source-built executable did not report {tag}; see {logfile}.")
+        reported = binary_version(binary)
+        if reported != version(tag):
+            result = subprocess.run([str(binary), "--version"],
+                                    env=dict(os.environ, OLLAMA_HOST="127.0.0.1:0"),
+                                    capture_output=True, text=True, timeout=10)
+            detail = (result.stdout + "\n" + result.stderr).strip()[:400]
+            raise RuntimeError(f"Source-built executable reported {reported}, expected {tag}; "
+                               f"exit={result.returncode}; {detail}. See {logfile}.")
         final = cache / tag
         if final.exists():
             raise RuntimeError(f"Existing incomplete build at {final}; preserve it and choose a different OLLAMA_FLEET_INSTALL_DIR.")
