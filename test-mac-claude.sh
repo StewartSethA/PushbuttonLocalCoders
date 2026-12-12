@@ -10,6 +10,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 base="https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/$ref"
 curl -fsSL "$base/lib/ollama_parallel_probe.py" -o "$tmp/probe.py"
+curl -fsSL "$base/lib/mac_claude_probe.py" -o "$tmp/claude-probe.py"
 # Do not restart a service on another host or a manually managed daemon.
 case "${OLLAMA_HOST:-127.0.0.1:11434}" in
   127.0.0.1:11434|localhost:11434|http://127.0.0.1:11434|http://localhost:11434) ;;
@@ -18,9 +19,6 @@ esac
 export OLLAMA_HOST=127.0.0.1:11434
 launchctl setenv OLLAMA_NUM_PARALLEL 2
 launchctl setenv OLLAMA_CONTEXT_LENGTH 65536
-launchctl setenv OLLAMA_MAX_LOADED_MODELS 1
-launchctl setenv OLLAMA_FLASH_ATTENTION 1
-launchctl setenv OLLAMA_KV_CACHE_TYPE q8_0
 if pgrep -x Ollama >/dev/null 2>&1; then
   osascript -e 'quit app "Ollama"'
 fi
@@ -47,6 +45,9 @@ export CLAUDE_CODE_AUTO_MODE_MODEL="$model"
 export CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY=1
 export API_TIMEOUT_MS=1800000
 echo "PASS  Native Anthropic API concurrency."
-echo "Resuming Claude in Auto mode. Ask it to execute a harmless Bash command to verify real classifier behavior."
+report="$HOME/.local/state/pushbutton/mac-claude-tests"
+mkdir -p "$report"
+python3 "$tmp/claude-probe.py" "$model" "$report"
+echo "Resuming your existing Claude conversation in Auto mode."
 # Resume using the original native Ollama launcher and its original session directory.
 ollama launch claude --model "$model" --yes -- --resume --permission-mode auto </dev/tty >/dev/tty 2>/dev/tty

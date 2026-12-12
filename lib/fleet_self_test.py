@@ -95,35 +95,65 @@ def memory(urls):
     return f"{len(owners[key])} runners, one inode, PSS {v['Pss']/1048576:.2f} GiB, RSS/PSS {v['Rss']/v['Pss']:.2f}x (whole blob)"
 
 
-def cli_agent(hermes, env, router, children):
-    # Real agent, synthetic task, isolated working directory, no shell writes requested.
-    before = cap.call(router, "/health")["requests"]
+def agent_events(hermes, env, prompt, toolsets=None):
     with tempfile.TemporaryDirectory(prefix="pushbutton-test-agent-") as work:
-        prompt = ("Use your delegate_task tool to delegate two independent read-only arithmetic tasks "
-                  "to child agents: compute 17+26 and 81-29. Wait for their results, "
-                  "then reply with exactly the text PBTEST 43 52. Do not run shell commands or access files.")
-        result = subprocess.run([hermes,"chat","--query",prompt,"--quiet","--output-format","stream-json"],
-                                env=env,cwd=work,capture_output=True,text=True,timeout=600)
-        print(result.stdout)
-        print(result.stderr)
-        if result.returncode:
-            raise RuntimeError(f"Hermes headless exit {result.returncode}; see report.")
-        # Require a tool event (not merely assistant prose) and traffic through router.
-        events = []
-        for line in result.stdout.splitlines():
-            try:
-                e = json.loads(line)
-                if isinstance(e,dict): events.append(e)
-            except ValueError:
-                pass
-        def has_tool(e):
-            if isinstance(e,dict):
-                return any(k in ("name","tool_name","tool") and v=="delegate_task" for k,v in e.items()) or any(has_tool(v) for v in e.values())
-            if isinstance(e,list): return any(has_tool(v) for v in e)
-            return False
-        if not any(has_tool(e) for e in events) or "PBTEST 43 52" not in result.stdout or cap.call(router,"/health")["requests"]-before < 3:
-            raise RuntimeError("Did not observe structured delegation event, expected answer and additional inference traffic.")
-    return "delegation event and results observed (not a 14-child execution test)"
+        command = [hermes,"chat","--query",prompt,"--quiet","--format","stream-json"]
+        if toolsets:
+            command += ["--toolsets",toolsets]
+        result = subprocess.run(command,env=env,cwd=work,stdin=subprocess.DEVNULL,
+                                capture_output=True,text=True,timeout=600)
+    print(result.stdout)
+    print(result.stderr)
+    if result.returncode:
+        raise RuntimeError(f"Hermes headless exit {result.returncode}; see report.")
+    events=[]
+    for line in result.stdout.splitlines():
+        try:
+            e=json.loads(line)
+            if isinstance(e,dict): events.append(e)
+        except ValueError:
+            pass
+    if not any(e.get("type")=="result" and e.get("exit_code")==0 for e in events):
+        raise RuntimeError("Missing successful terminal Hermes event.")
+    return events
+
+
+def cli_agent(hermes, env, router, children):
+    before = cap.call(router, "/health")["requests"]
+    n = 1 if children<2 else 2
+    a,b,c,d = [secrets.randbelow(50)+20 for _ in range(4)]
+    tasks = [f"compute {a}+{b}",f"compute {c}+{d}"][:n]
+    expected = [str(a+b),str(c+d)][:n]
+    prompt = ("Use your delegate_task tool to delegate these independent read-only arithmetic tasks "
+              f"to {n} child agent(s), one per task: " + "; ".join(tasks) +
+              ". Wait for their results and report the answers in order. Do not run shell commands or access files.")
+    events=agent_events(hermes,env,prompt)
+    completed=[e for e in events if e.get("type")=="tool_result" and e.get("name")=="delegate_task" and not e.get("is_error")]
+    finals=[e.get("text","") for e in events if e.get("type")=="result"]
+    if not completed or not all(any(value in text for text in finals) for value in expected) or cap.call(router,"/health")["requests"]-before < n+2:
+        raise RuntimeError("Did not observe completed delegation, expected answers and child inference traffic.")
+    return f"{n} requested children, completed tool event and correct results (not a 14-child execution test)"
+
+
+def smart_approval(hermes, env, approval_url, logdir):
+    # Only a harmless arithmetic command is actually executed. The installed
+    # guardian must receive a request and the terminal tool must return output.
+    import re
+    reviewer = Path(logdir)/f"ollama-{port(approval_url)}.log"
+    start = reviewer.stat().st_size
+    a,b=secrets.randbelow(500)+100,secrets.randbelow(500)+100
+    expected=str(a*b)
+    cmd=f"python3 -c 'print({a}*{b})'"
+    events=agent_events(hermes,env,"Execute exactly this harmless command using the terminal tool, then report its stdout: "+cmd+". Do not access files or run other commands.","terminal")
+    output=[e.get("output","") for e in events if e.get("type")=="tool_result" and e.get("name")=="terminal" and not e.get("is_error")]
+    if not any(expected in s for s in output):
+        raise RuntimeError("Harmless terminal command did not return expected result.")
+    with reviewer.open("rb") as f:
+        f.seek(start)
+        recent=f.read().decode(errors="replace")
+    if not re.search(r"POST[^\n]*(?:/v1/chat/completions|/api/chat|/v1/responses)",recent):
+        raise RuntimeError("Terminal completed but no new reviewer inference request was observed; classifier path not proven.")
+    return "terminal result and new reviewer inference request observed"
 
 
 def run_suite(args, router, urls, models, approval_url, approval_model, hermes, env, logdir, count):
@@ -157,7 +187,10 @@ def run_suite(args, router, urls, models, approval_url, approval_model, hermes, 
         return f"{count} GPUs, {len(urls)} coding, {args.context:,} context; startup GPU/MTP checks passed"
     print("\n=== Pushbutton acceptance ===",flush=True)
     check("Topology / residency / context",topology)
-    check("Reviewer concurrency",lambda:f"{verify_overlap(approval_url,approval_model,context=args.approval_context or args.context):.2f}s overlap")
+    if count == 1 or args.approval_slots == 2:
+        check("Reviewer concurrency",lambda:f"{verify_overlap(approval_url,approval_model,context=args.approval_context or args.context):.2f}s overlap")
+    else:
+        skip("Reviewer concurrency","reviewer configured with one slot")
     if args.protect_processes:
         check("Process deny policy",lambda:verify_process_guard(hermes,env))
     else:
@@ -165,7 +198,10 @@ def run_suite(args, router, urls, models, approval_url, approval_model, hermes, 
     check("Tool round trip",lambda:cap.test_tools(router,args.model))
     check("Conversation affinity",lambda:affinity(router,args.model))
     check("Concurrent PP/TG",lambda:throughput(urls,models))
-    check("Shared model memory",lambda:memory(urls))
+    if len(urls)>1:
+        check("Shared model memory",lambda:memory(urls))
+    else:
+        skip("Shared model memory","one coding replica")
     def vision():
         caps=cap.call(port(urls[0]),"/api/show",{"model":models[0]}).get("capabilities",[])
         return "vision" in caps
@@ -179,6 +215,10 @@ def run_suite(args, router, urls, models, approval_url, approval_model, hermes, 
     else:
         skip("Image interpretation","loaded model does not advertise vision")
     check("Hermes agent delegation",lambda:cli_agent(hermes,env,router,len(urls)-1))
+    if count>1:
+        check("Hermes smart approval",lambda:smart_approval(hermes,env,approval_url,logdir))
+    else:
+        skip("Dedicated reviewer traffic","shared worker; overlap and coding admission tested separately")
     target=args.test_context or args.context
     check(f"Long context {target:,}",lambda:cap.long_context(port(urls[0]),models[0],target,7200))
     if target<1048576:
