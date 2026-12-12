@@ -20,7 +20,18 @@ export OLLAMA_HOST=127.0.0.1:11434
 launchctl setenv OLLAMA_NUM_PARALLEL 2
 launchctl setenv OLLAMA_CONTEXT_LENGTH 65536
 if pgrep -x Ollama >/dev/null 2>&1; then
-  osascript -e 'quit app "Ollama"'
+  if ! osascript -e 'quit app "Ollama"'; then
+    # Apple Event -128 can mean the app refused or canceled the quit.
+    # Do not force-kill it or mistake a running old daemon for a new one.
+    echo "Automatic quit was not accepted. Quit Ollama from its menu-bar icon."
+    if [[ -t 1 ]] && [[ -r /dev/tty ]]; then
+      printf 'After Ollama has quit, press Enter to continue (Ctrl-C to cancel): '
+      IFS= read -r _ </dev/tty || exit 1
+    else
+      echo "Run this test again after manually quitting Ollama."
+      exit 1
+    fi
+  fi
 fi
 for i in {1..30}; do
   if ! curl -fsS --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then break; fi
