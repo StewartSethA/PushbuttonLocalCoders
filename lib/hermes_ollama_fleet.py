@@ -451,6 +451,8 @@ def run(args, stack):
     count = min(len(devices), 16) if args.gpus is None else args.gpus
     if not 1 <= count <= min(16, len(devices)) or len(set(devices[:count])) != count:
         raise RuntimeError("Select 1–16 distinct available GPUs.")
+    if getattr(args, "self_test", False):
+        args.self_test_count = count
     shared = count == 1
     approval_context = getattr(args, "approval_context", None)
     requested_approval_slots = getattr(args, "approval_slots", None)
@@ -528,8 +530,12 @@ def run(args, stack):
     (home / "config.yaml").write_text(json.dumps(config, indent=2))
     env = dict(os.environ, HERMES_HOME=str(home), OPENAI_API_KEY="pushbutton-local",
                OPENAI_BASE_URL=coder_url)
-    if protect_processes:
+    if protect_processes and not getattr(args, "self_test", False):
         verify_process_guard(hermes, env)
+    if getattr(args, "self_test", False):
+        from fleet_self_test import run_suite
+        return run_suite(args, router.server_port, urls, served_models, approval_url,
+                         approval_model, hermes, env, logdir, count)
     print(f"{len(urls)} coding GPU(s) at {coder_url}; approvals at {approval_url}. "
           f"Temporary Hermes state: {home}", flush=True)
     # The curl | bash installer owns stdin until EOF. Reattach the interactive
@@ -565,6 +571,8 @@ def main():
     parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get(
         "CLAUDE_LOCAL_STATE", "~/.local/share/pushbutton/claude-local")) / "hermes-fleet-logs")
     parser.add_argument("--tui", action="store_true")
+    parser.add_argument("--self-test", action="store_true", help="run automated tests instead of an interactive session; then tear down")
+    parser.add_argument("--test-context", type=int, help="actual near-capacity prompt to test; default: configured coding context")
     parser.add_argument("--ollama-no-update", action="store_true",
                         help="reuse a working installed Ollama without checking releases (install if absent)")
     args = parser.parse_args()
@@ -575,6 +583,8 @@ def main():
             parser.error("--context must be auto or an integer")
         if args.context < 64000:
             parser.error("Hermes requires --context of at least 64000 tokens")
+    if args.test_context is not None and (not args.self_test or args.test_context < 8192):
+        parser.error("--test-context requires --self-test and at least 8192 tokens")
     if args.approval_context is not None and args.approval_context < 64000:
         parser.error("--approval-context must be at least 64000")
     if args.threads is not None and args.threads < 1:
@@ -598,12 +608,18 @@ def main():
     try:
         with ExitStack() as stack:
             try:
-                return run(args, stack)
+                result = run(args, stack)
             finally:
                 # Do not let repeated Ctrl-C / hangup interrupt teardown.
                 # The foreground Hermes child is still stopped separately.
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                     signal.signal(sig, signal.SIG_IGN)
+        if args.self_test:
+            count = getattr(args, "self_test_count", None)
+            if count is not None:
+                check_ports(args.port_base, count + 1)
+                print("PASS  Teardown: worker and router ports reusable.", flush=True)
+        return result
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:

@@ -1005,3 +1005,8 @@ incomplete weights. See [STORAGE.md](STORAGE.md) for storage and resume details.
 ## License
 
 MIT
+
+
+### One-command acceptance tests
+
+Run the installer with `--ollama-fleet qwen4 --gpus 16 --context auto --mtp 3 --approval-slots 2 --approval-context 65536 --protect-processes --self-test` on an idle NVIDIA host. It starts a test fleet, checks routing, tool calls, parallel inference, throughput, file-backed memory, real Hermes delegation and actual long-context retrieval, then tears down. Vision is checked only when the loaded model advertises it. Use `--test-context 65536` for a shorter long-context check; the default tests the configured window. A million-token run requires explicit context and sufficient memory. The per-run report stays in the fleet log directory. On macOS, `bash test-mac-claude.sh` restarts the user's Ollama app, checks real native Anthropic overlap and resumes Claude with its client-side classifier enabled. It does not prove actual classifier verdicts until a guarded tool is exercised in Claude.

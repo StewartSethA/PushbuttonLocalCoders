@@ -7,6 +7,9 @@ on:
       - lib/hermes_ollama_fleet.py
       - lib/coder_local_lb.py
       - lib/hermes_fleet_bench.py
+      - lib/fleet_self_test.py
+      - tests/test_fleet_self_test.py
+      - test-mac-claude.sh
       - lib/ollama_capability_probe.py
       - tests/test_ollama_capability_probe.py
       - tests/test_hermes_fleet_bench.py
@@ -38,6 +41,9 @@ on:
       - lib/hermes_ollama_fleet.py
       - lib/coder_local_lb.py
       - lib/hermes_fleet_bench.py
+      - lib/fleet_self_test.py
+      - tests/test_fleet_self_test.py
+      - test-mac-claude.sh
       - lib/ollama_capability_probe.py
       - tests/test_ollama_capability_probe.py
       - tests/test_hermes_fleet_bench.py
@@ -78,7 +84,8 @@ jobs:
           python3 -m unittest discover -s tests -p test_hermes_fleet_bench.py -v
           python3 -m unittest discover -s tests -p test_ollama_capability_probe.py -v
           python3 -m unittest discover -s tests -p test_ollama_legacy_cuda.py -v
-          bash -n install.sh lib/install_claude.sh lib/install_ollama.sh
+          bash -n install.sh lib/install_claude.sh lib/install_ollama.sh test-mac-claude.sh
+          python3 -m unittest discover -s tests -p test_fleet_self_test.py -v
           python3 -m unittest discover -s tests -p test_ollama_parallel_probe.py -v
           python3 -m unittest discover -s tests -p test_native_claude_ollama.py -v
           bash tests/test_install_ollama.sh
