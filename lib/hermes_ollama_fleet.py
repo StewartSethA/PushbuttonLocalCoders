@@ -1,5 +1,7 @@
 """Launch an isolated Hermes session against a local, single-host Ollama fleet."""
 import argparse
+import hashlib
+import math
 from contextlib import ExitStack
 import json
 import os
@@ -82,7 +84,29 @@ def stop(process):
             process.wait()
 
 
-def gpu_memory_preflight(devices, model, approval_model, context, minimum=None):
+def estimated_qwen4_vram(context, mtp=0):
+    # Measured V100 estimate: 17864 MiB at 65536, with ~918 MiB
+    # context buffers. Include headroom and conservative context growth.
+    return 18432 + math.ceil(max(0, context - 65536) / 1024) * 16 + (2048 if mtp else 0)
+
+
+def auto_context(free_mib, mtp=0):
+    # Never silently try 1M: the 32GB V100 needs real measurements at that size.
+    for context in (524288, 262144, 131072, 65536):
+        if free_mib >= estimated_qwen4_vram(context, mtp):
+            return context
+    return 65536
+
+
+def thread_budget(count):
+    try:
+        n = len(os.sched_getaffinity(0))
+    except AttributeError:
+        n = os.cpu_count() or 1
+    return max(1, min(8, n // count))
+
+
+def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, mtp=0):
     """Check available, not nominal, VRAM before starting any model workers.
 
     The default threshold is a conservative estimate for the known Qwen4
@@ -106,12 +130,15 @@ def gpu_memory_preflight(devices, model, approval_model, context, minimum=None):
     print(f"VRAM preflight: {len(devices)} GPU(s), free "
           f"{min(memory[gpu][1] for gpu in devices)}–"
           f"{max(memory[gpu][1] for gpu in devices)} MiB.", flush=True)
+    if context == "auto":
+        context = auto_context(min(memory[gpu][1] for gpu in devices), mtp) if model == QWEN4_FLEET_DEFAULT else 65536
+        print(f"Automatic common context: {context} tokens (estimated fit; inference will validate).", flush=True)
     blocked = []
     for i, gpu in enumerate(devices):
         tag = approval_model if i == len(devices) - 1 else model
         threshold = minimum
-        if threshold is None and tag == QWEN4_FLEET_DEFAULT and 64000 <= context <= 65536:
-            threshold = 18432  # observed estimate ~17864 MiB; reserve modest headroom
+        if threshold is None and tag == QWEN4_FLEET_DEFAULT:
+            threshold = estimated_qwen4_vram(context, mtp if i != len(devices) - 1 else 0)
         total, free = memory[gpu]
         if threshold is not None and free < threshold:
             blocked.append(f"{gpu}: {free}/{total} MiB free (need ~{threshold})")
@@ -123,14 +150,43 @@ def gpu_memory_preflight(devices, model, approval_model, context, minimum=None):
                            f"{detail}\n"
                            "Inspect nvidia-smi and free only GPUs you control, or explicitly select fewer GPUs. "
                            "No existing processes were stopped.")
+    return context
 
 
-def start_worker(stack, gpu, port, model, context, logdir, ollama):
+def prepare_mtp_model(url, model, tags, depth):
+    """Use an immutable derived manifest, preserving the base GGUF and template."""
+    if not depth:
+        return model
+    info = api(url, "/api/show", {"model": model}, timeout=60)
+    meta = info.get("model_info", {})
+    arch = meta.get("general.architecture", "")
+    heads = meta.get(f"{arch}.nextn_predict_layers", 0)
+    if not isinstance(heads, (int, float)) or heads <= 0:
+        raise RuntimeError(f"{model} does not advertise an embedded MTP head; use --mtp 0.")
+    entry = next((m for m in tags if m.get("name") in (model, model + ":latest")), None)
+    digest = (entry or {}).get("digest")
+    if not digest:
+        raise RuntimeError("Cannot identify base model digest for MTP alias.")
+    key = hashlib.sha256(f"{model}:{digest}:{depth}".encode()).hexdigest()[:20]
+    alias = f"pushbutton/qwen4-fleet:mtp{depth}-{key}"
+    if not any(m.get("name") == alias for m in tags):
+        result = api(url, "/api/create", {"model": alias, "from": model,
+                     "parameters": {"draft_num_predict": depth}, "stream": False}, timeout=300)
+        if result.get("status") != "success" or result.get("error"):
+            raise RuntimeError(f"Could not create local MTP alias: {result}")
+        print(f"Created local MTP{depth} alias {alias}; reusing model blobs.", flush=True)
+    return alias
+
+
+def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mtp=0):
     url = f"http://127.0.0.1:{port}"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, OLLAMA_HOST=url,
                OLLAMA_VULKAN="0", GGML_VK_VISIBLE_DEVICES="-1", OLLAMA_SCHED_SPREAD="false",
                OLLAMA_CONTEXT_LENGTH=str(context), OLLAMA_NUM_PARALLEL="1",
                OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_KEEP_ALIVE="-1")
+    if threads:
+        env["LLAMA_ARG_THREADS"] = str(threads)
+        env["OMP_NUM_THREADS"] = str(threads)
     if is_qwen4(model):
         # Preserve the intended CPU/SSD input lookup only. Avoid inherited
         # expert-offload settings and select a compact KV cache by default.
@@ -154,14 +210,19 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama):
             time.sleep(0.25)
     else:
         raise RuntimeError(f"Ollama did not become ready. See {logpath}")
-    names = {m["name"] for m in api(url, "/api/tags")["models"]}
+    tags = api(url, "/api/tags")["models"]
+    names = {m["name"] for m in tags}
     if model not in names and model + ":latest" not in names:
         subprocess.run([ollama, "pull", model], env=env, check=True)
+        tags = api(url, "/api/tags")["models"]
+    model = prepare_mtp_model(url, model, tags, mtp)
     # A load-only request does not necessarily construct the inference graph.
     # Decode a token to catch scheduler assertions before opening the agent.
     try:
-        probe = api(url, "/api/generate", {"model": model, "prompt": "Hi", "stream": False,
-                                   "keep_alive": -1, "options": {"num_ctx": context, "num_predict": 1}}, timeout=300)
+        probe = api(url, "/api/generate", {"model": model,
+                                   "prompt": "List ten consecutive integers starting at one." if mtp else "Hi",
+                                   "stream": False, "keep_alive": -1,
+                                   "options": {"num_ctx": context, "num_predict": 24 if mtp else 1}}, timeout=300)
     except HTTPError as exc:
         body = exc.read(8192).decode("utf-8", errors="replace")
         try:
@@ -184,7 +245,12 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama):
     if not isinstance(actual, int) or actual < context:
         raise RuntimeError(f"{url}/api/ps reports context_length={actual} for {model}; "
                            f"requested {context}. Check the Ollama version and available VRAM.")
-    return url
+    if mtp:
+        fresh = current_runner_log(logpath, log_start)
+        if not re.search(r"--spec-type[ =]+draft-mtp", fresh) or not re.search(r"--spec-draft-n-max[ =]+" + str(mtp) + r"\b", fresh):
+            raise RuntimeError(f"MTP{mtp} was requested but runner command did not confirm it; see {logpath}. Use --mtp 0 to revert.")
+        print(f"MTP{mtp} launch flags verified on {gpu}; actual acceptance requires benchmarking.", flush=True)
+    return url, model
 
 
 def ensure_hermes():
@@ -249,8 +315,10 @@ def run(args, stack):
         raise RuntimeError("Select 2–16 distinct available GPUs, including one for approvals.")
     if not 1 <= args.port_base <= 65535 - count:
         raise RuntimeError("Invalid port range or context length.")
-    gpu_memory_preflight(devices[:count], args.model, args.approval_model,
-                         args.context, args.min_free_vram_mib)
+    args.context = gpu_memory_preflight(devices[:count], args.model, args.approval_model,
+                         args.context, args.min_free_vram_mib, args.mtp)
+    threads = args.threads or thread_budget(count)
+    print(f"CPU threads per runner: {threads}; MTP draft depth: {args.mtp} (coding workers only).", flush=True)
     # Detect existing listeners before loading models on any card.
     for port in range(args.port_base, args.port_base + count + 1):
         with socket.socket() as probe:
@@ -272,13 +340,19 @@ def run(args, stack):
         ollama = ensure_ollama(no_update=args.ollama_no_update)
     home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pushbutton-hermes-")))
     urls = []
+    served_models = []
     for i, gpu in enumerate(devices[:count]):
         model = args.approval_model if i == count - 1 else args.model
-        urls.append(start_worker(stack, gpu, args.port_base + i, model, args.context, logdir, ollama))
+        url, served = start_worker(stack, gpu, args.port_base + i, model, args.context, logdir, ollama,
+                                   threads, args.mtp if i != count - 1 else 0)
+        urls.append(url)
+        served_models.append(served)
     approval_url = urls.pop()
+    approval_model = served_models.pop()
     router = ThreadingHTTPServer(("127.0.0.1", args.port_base + count), Handler)
     stack.callback(router.server_close)
-    router.pool = Pool([{"model": args.model, "url": url, "context_length": args.context} for url in urls], least_busy=True)
+    router.pool = Pool([{"model": args.model, "alias": served, "url": url, "context_length": args.context}
+                        for url, served in zip(urls, served_models)], least_busy=True, prefix_affinity=True)
     router.verbose = False
     threading.Thread(target=router.serve_forever, daemon=True).start()
     stack.callback(router.shutdown)
@@ -290,7 +364,7 @@ def run(args, stack):
         "delegation": {"model": args.model, "base_url": coder_url,
                        "max_concurrent_children": max(1, len(urls) - 1), "max_spawn_depth": 1},
         "approvals": {"mode": "smart"},
-        "auxiliary": {"approval": {"provider": "ollama", "model": args.approval_model,
+        "auxiliary": {"approval": {"provider": "ollama", "model": approval_model,
                                    "base_url": approval_url + "/v1"}},
         "checkpoints": {"enabled": False},
     }
@@ -317,7 +391,10 @@ def main():
     parser.add_argument("model", nargs="?", default="qwen4", help="model tag (default: qwen4, resolves to Unsloth UD-IQ3_S + Q8_0 Engram)")
     parser.add_argument("--gpus", type=int, help="total GPU count, including the reviewer (default: up to 16 visible GPUs)")
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
-    parser.add_argument("--context", type=int, default=65536)
+    parser.add_argument("--context", default="auto", help="tokens or auto (Qwen4 up to 512K; other models 64K)")
+    parser.add_argument("--mtp", type=int, default=0, choices=range(0, 7), metavar="0-6",
+                        help="embedded MTP draft depth for coding GPUs; 0 preserves baseline")
+    parser.add_argument("--threads", type=int, help="CPU threads per runner (default: available CPUs divided by workers, capped at 8)")
     parser.add_argument("--port-base", type=int, default=19280)
     parser.add_argument("--min-free-vram-mib", type=int,
                         help="per-GPU minimum free VRAM; default Qwen4 at 64K: 18432 MiB; 0 disables threshold")
@@ -327,13 +404,22 @@ def main():
     parser.add_argument("--ollama-no-update", action="store_true",
                         help="reuse a working installed Ollama without checking releases (install if absent)")
     args = parser.parse_args()
-    if args.context < 64000:
-        parser.error("Hermes requires --context of at least 64000 tokens")
+    if args.context != "auto":
+        try:
+            args.context = int(args.context)
+        except ValueError:
+            parser.error("--context must be auto or an integer")
+        if args.context < 64000:
+            parser.error("Hermes requires --context of at least 64000 tokens")
+    if args.threads is not None and args.threads < 1:
+        parser.error("--threads must be positive")
     if args.min_free_vram_mib is not None and args.min_free_vram_mib < 0:
         parser.error("--min-free-vram-mib must be nonnegative")
     requested = args.model
     args.model = resolve_fleet_model(args.model)
     args.approval_model = resolve_fleet_model(args.approval_model or args.model)
+    if args.mtp and not is_qwen4(args.model):
+        parser.error("--mtp currently supports Qwen4 fleet models only")
     if requested != args.model:
         print(f"Qwen4 fleet default: {args.model} (Unsloth UD-IQ3_S, Q8_0 Engram, approximately 40 GB shared download).", flush=True)
     def interrupted(signum, frame):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import signal
@@ -17,31 +18,81 @@ HOP_HEADERS = {
 }
 
 
+def prompt_fingerprint(body):
+    """Bounded, content-free fingerprints of exact message prefixes."""
+    if not isinstance(body, dict):
+        return ()
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return ()
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                         ensure_ascii=False).encode()).digest()
+    preamble = {k: body.get(k) for k in ("model", "tools", "tool_choice",
+                                         "response_format", "reasoning_effort", "reasoning")}
+    # Include the first user message before considering this a conversation hit.
+    # Common system instructions alone should not pin unrelated conversations.
+    return (digest(preamble),) + tuple(digest(message) for message in messages[:2048])
+
+
+def prefix_score(a, b):
+    n = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        n += 1
+    return n if n >= 3 else 0
+
+
 class Pool:
-    def __init__(self, backends: list[dict], least_busy=False):
+    def __init__(self, backends: list[dict], least_busy=False, prefix_affinity=False):
         if not backends:
             raise ValueError("at least one backend is required")
         self.backends = backends
         self._active = {id(b): 0 for b in backends} if least_busy else None
         self._i = 0
         self._lock = threading.Lock()
+        self._prefix = {} if least_busy and prefix_affinity else None
+        self._hits = 0
+        self._requests = 0
 
-    def next(self) -> dict:
+    def next(self, fingerprint=()) -> dict:
         with self._lock:
+            order = [(self._i + j) % len(self.backends) for j in range(len(self.backends))]
             if self._active is not None:
                 minimum = min(self._active.values())
-                while self._active[id(self.backends[self._i])] > minimum:
-                    self._i = (self._i + 1) % len(self.backends)
-            b = self.backends[self._i]
-            self._i = (self._i + 1) % len(self.backends)
+                order = [i for i in order if self._active[id(self.backends[i])] == minimum]
+            if self._prefix is not None and fingerprint and minimum == 0:
+                def score(i):
+                    return prefix_score(fingerprint, self._prefix.get(id(self.backends[i]), ()))
+                best = max(order, key=score)
+                if score(best):
+                    self._hits += 1
+                    order = [best]
+            i = order[0]
+            b = self.backends[i]
+            self._i = (i + 1) % len(self.backends)
+            self._requests += 1
             if self._active is not None:
                 self._active[id(b)] += 1
+                if self._active[id(b)] > 1 and self._prefix is not None:
+                    self._prefix.pop(id(b), None)
             return b
 
-    def release(self, backend):
+    def release(self, backend, fingerprint=(), success=False):
         if self._active is not None:
             with self._lock:
-                self._active[id(backend)] -= 1
+                key = id(backend)
+                if self._prefix is not None:
+                    if success and fingerprint and self._active[key] == 1:
+                        self._prefix[key] = fingerprint
+                    else:
+                        self._prefix.pop(key, None)
+                self._active[key] -= 1
+
+    def stats(self):
+        with self._lock:
+            return {"requests": self._requests, "prefix_affinity_hits": self._hits}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -67,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path in ("/", "/health", "/health/liveliness"):
-            return self._json(200, {"status": "ok", "replicas": len(self.pool.backends)})
+            return self._json(200, {"status": "ok", "replicas": len(self.pool.backends), **self.pool.stats()})
         if path in ("/v1/models", "/models"):
             models = []
             seen = set()
@@ -93,7 +144,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self._json(400, {"error": {"message": f"bad JSON: {exc}"}})
 
-        backend = self.pool.next()
+        fingerprint = prompt_fingerprint(body) if self.pool._prefix is not None else ()
+        backend = self.pool.next(fingerprint)
+        success = False
         if backend.get("alias"):
             body["model"] = backend["alias"]
         raw = json.dumps(body, separators=(",", ":")).encode()
@@ -125,6 +178,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 self.wfile.flush()
+            success = 200 <= resp.status < 300
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:
@@ -135,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
         finally:
             conn.close()
-            self.pool.release(backend)
+            self.pool.release(backend, fingerprint, success)
 
 
 def main() -> int:

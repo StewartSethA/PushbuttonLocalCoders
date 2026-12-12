@@ -105,6 +105,53 @@ class FleetTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Insufficient"):
                 fleet.gpu_memory_preflight(["GPU-a", "GPU-b"], "tiny", "tiny", 65536, 4000)
 
+    def test_auto_context_and_threads(self):
+        self.assertEqual(fleet.auto_context(30000, 3), 524288)
+        self.assertEqual(fleet.auto_context(22000, 3), 131072)
+        self.assertEqual(fleet.auto_context(18432), 65536)
+        with patch.object(fleet.os, "sched_getaffinity", return_value=set(range(96))):
+            self.assertEqual(fleet.thread_budget(12), 8)
+            self.assertEqual(fleet.thread_budget(16), 6)
+
+    def test_mtp_alias_uses_existing_digest(self):
+        model = fleet.QWEN4_FLEET_DEFAULT
+        tags = [{"name": model, "digest": "abc"}]
+        metadata = {"model_info": {"general.architecture": "qwen4exp", "qwen4exp.nextn_predict_layers": 1}}
+        with patch.object(fleet, "api", side_effect=[metadata, {"status": "success"}]) as api:
+            alias = fleet.prepare_mtp_model("url", model, tags, 3)
+            self.assertTrue(alias.startswith("pushbutton/qwen4-fleet:mtp3-"))
+            self.assertEqual(api.call_args.args[2]["from"], model)
+            self.assertEqual(api.call_args.args[2]["parameters"], {"draft_num_predict": 3})
+        with patch.object(fleet, "api", return_value=metadata) as api:
+            self.assertEqual(fleet.prepare_mtp_model("url", model, tags + [{"name": alias}], 3), alias)
+            self.assertEqual(api.call_count, 1)
+        with patch.object(fleet, "api", return_value={"model_info": {}}):
+            with self.assertRaisesRegex(RuntimeError, "embedded MTP head"):
+                fleet.prepare_mtp_model("url", model, tags, 3)
+
+    def test_affinity_prefers_matching_idle_replica(self):
+        from coder_local_lb import Pool, prompt_fingerprint
+        backends = [{"url": "a"}, {"url": "b"}]
+        pool = Pool(backends, least_busy=True, prefix_affinity=True)
+        def prompt(text, extra=False):
+            messages = [{"role": "system", "content": "system"}, {"role": "user", "content": text}]
+            if extra:
+                messages.append({"role": "assistant", "content": "reply"})
+            return prompt_fingerprint({"model": "model", "messages": messages})
+        x = prompt("first")
+        a = pool.next(x)
+        pool.release(a, x, True)
+        y = prompt("other")
+        b = pool.next(y)
+        self.assertIsNot(a, b)
+        pool.release(b, y, True)
+        self.assertIs(pool.next(prompt("first", True)), a)
+        # Busy affinity target must not delay an unrelated or concurrent request.
+        self.assertIs(pool.next(x), b)
+        pool.release(a)
+        pool.release(b)
+        self.assertEqual(pool.stats()["prefix_affinity_hits"], 1)
+
     def test_sixteen_gpu_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
