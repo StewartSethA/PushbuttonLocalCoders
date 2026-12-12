@@ -96,6 +96,20 @@ def build_failure_summary(logfile, start=0):
     return "\n".join(line[:240] for line in (unique or lines[-15:]))
 
 
+def legacy_cpu_cmake_flags():
+    # Ollama's local runner requests ALL_VARIANTS by default, including
+    # Sapphire Rapids (AVX512-BF16 and AMX), which GCC 9 cannot compile.
+    # Top-level GGML cache arguments are forwarded after its default args.
+    # Keep dynamic CPU backend support and use the portable CPU variant.
+    return ["-DGGML_CPU_ALL_VARIANTS=OFF",
+            "-DGGML_NATIVE=OFF",
+            "-DGGML_AVX512_BF16=OFF",
+            "-DGGML_AMX_TILE=OFF",
+            "-DGGML_AMX_INT8=OFF",
+            "-DGGML_AMX_BF16=OFF",
+            "-DGGML_AVX_VNNI=OFF"]
+
+
 def ensure_legacy_ollama(arches, no_update=False):
     toolkit, cuda = cuda_toolkit()
     root = writable_directory(os.environ.get("OLLAMA_FLEET_INSTALL_DIR",
@@ -175,6 +189,7 @@ def ensure_legacy_ollama(arches, no_update=False):
                        GOTOOLCHAIN="local")
             run(["cmake", "-S", src, "-B", build,
                  "-DOLLAMA_LLAMA_BACKENDS=cuda_v12",
+                 *legacy_cpu_cmake_flags(),
                  "-DCMAKE_BUILD_TYPE=Release",
                  f"-DCMAKE_CUDA_ARCHITECTURES={arch_arg}",
                  f"-DCUDAToolkit_ROOT={toolkit}",

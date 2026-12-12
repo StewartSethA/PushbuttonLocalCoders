@@ -45,3 +45,10 @@ class LegacyTests(unittest.TestCase):
             self.assertIn("missing header", summary)
             self.assertNotIn("stale", summary)
             self.assertNotIn("Built target", summary)
+
+    def test_legacy_cpu_build_disables_sapphire_rapids_variants(self):
+        flags = legacy.legacy_cpu_cmake_flags()
+        self.assertIn("-DGGML_CPU_ALL_VARIANTS=OFF", flags)
+        self.assertIn("-DGGML_NATIVE=OFF", flags)
+        for feature in ("AVX512_BF16", "AMX_TILE", "AMX_INT8", "AMX_BF16", "AVX_VNNI"):
+            self.assertIn(f"-DGGML_{feature}=OFF", flags)
