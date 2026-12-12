@@ -3,6 +3,9 @@ import json
 import os
 from pathlib import Path
 import socket
+import signal
+import time
+from contextlib import ExitStack
 import subprocess
 import tempfile
 import unittest
@@ -152,6 +155,50 @@ class FleetTest(unittest.TestCase):
         pool.release(b)
         self.assertEqual(pool.stats()["prefix_affinity_hits"], 1)
 
+    def test_port_preflight_rejects_listener_but_accepts_time_wait(self):
+        with socket.socket() as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(("127.0.0.1", 0))
+            port = server.getsockname()[1]
+            server.listen()
+            with self.assertRaisesRegex(RuntimeError, f"Port {port} is occupied"):
+                fleet.check_ports(port, 1)
+            with socket.create_connection(("127.0.0.1", port)) as client:
+                conn, _ = server.accept()
+                # Server actively closes first, leaving server-side TIME_WAIT.
+                conn.close()
+                self.assertEqual(client.recv(1), b"")
+        fleet.check_ports(port, 1)
+
+    def test_port_locks_release_on_exit(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(fleet.Path, "home", return_value=Path(temp)):
+            with ExitStack() as stack:
+                fleet.lock_ports(stack, 19280, 2)
+                with ExitStack() as other, self.assertRaisesRegex(RuntimeError, "reserving port 19281"):
+                    fleet.lock_ports(other, 19281, 2)
+            with ExitStack() as stack:
+                fleet.lock_ports(stack, 19280, 2)
+
+    def test_worker_teardown_includes_child_after_parent_exits(self):
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "child"
+            token = "test-private-fleet"
+            env = dict(os.environ, PUSHBUTTON_FLEET_WORKER=token)
+            code = ("import subprocess,sys; "
+                    "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
+                    "open(sys.argv[1],'w').write(str(p.pid))")
+            proc = subprocess.Popen([sys.executable, "-c", code, str(report)],
+                                    env=env, start_new_session=True)
+            try:
+                proc.wait(timeout=5)
+                self.assertTrue(report.exists())
+                self.assertTrue(fleet.owned_worker_group(proc.pid, token))
+                self.assertFalse(fleet.owned_worker_group(proc.pid, "wrong-token"))
+                fleet.stop_worker(proc, token)
+                self.assertFalse(fleet.owned_worker_group(proc.pid, token))
+            finally:
+                fleet.stop_worker(proc, token)
+
     def test_sixteen_gpu_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -226,9 +273,10 @@ Path(os.environ["REPORT"]).write_text(str(home))
                         sock.close()
             else:
                 self.fail("No free port range")
-            subprocess.run([ROOT / "hermes-local", "--ollama-fleet", "qwen3.8:27b", "--port-base",
-                            str(base), "--log-dir", str(root / "logs"), "--ollama-no-update"],
-                           env=env, check=True, timeout=60)
+            command = [ROOT / "hermes-local", "--ollama-fleet", "qwen3.8:27b", "--port-base",
+                       str(base), "--log-dir", str(root / "logs"), "--ollama-no-update"]
+            for _ in range(2):
+                subprocess.run(command, env=env, check=True, timeout=60)
             self.assertFalse(Path((root / "report").read_text()).exists())
             for port in range(base, base + 17):
                 with socket.socket() as sock:

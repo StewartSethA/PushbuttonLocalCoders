@@ -1,5 +1,7 @@
 """Launch an isolated Hermes session against a local, single-host Ollama fleet."""
 import argparse
+import errno
+import fcntl
 import hashlib
 import math
 from contextlib import ExitStack
@@ -15,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from urllib.request import urlopen, Request
 from urllib.error import HTTPError
 
@@ -82,6 +85,79 @@ def stop(process):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+def check_ports(base, count):
+    """Allow recently closed connections but reject live listeners."""
+    for port in range(base, base + count):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+                probe.listen(1)
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    raise RuntimeError(
+                        f"Port {port} is occupied or not yet reusable. "
+                        f"Inspect: ss -ltnp 'sport = :{port}'. "
+                        "Stop only the owning fleet or choose --port-base."
+                    ) from exc
+                raise
+
+
+def lock_ports(stack, base, count):
+    """Serialize cooperating launches; flock releases automatically on exit."""
+    root = writable_directory(Path.home() / ".local/state/pushbutton/fleet-port-locks")
+    for port in range(base, base + count):
+        lock = stack.enter_context((root / f"{port}.lock").open("a"))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Another local fleet is reserving port {port}. "
+                               "Wait for it to exit or choose --port-base.") from exc
+
+
+def owned_worker_group(pgid, token):
+    """Find live members of a private worker session with its unique marker."""
+    marker = b"PUSHBUTTON_FLEET_WORKER=" + token.encode()
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            # After comm: state, ppid, pgrp, session.
+            if fields[0] == "Z" or int(fields[2]) != pgid or int(fields[3]) != pgid:
+                continue
+            if marker in (proc / "environ").read_bytes().split(b"\0"):
+                return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False
+
+
+def stop_worker(process, token):
+    """Stop only the isolated process group created for this Ollama worker."""
+    pgid = process.pid
+    def alive():
+        return process.poll() is None or owned_worker_group(pgid, token)
+    def send(sig):
+        if alive():
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                pass
+    send(signal.SIGTERM)
+    deadline = time.monotonic() + 8
+    while alive() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if alive():
+        send(signal.SIGKILL)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        print(f"Worker {pgid} has not exited; inspect it before restarting.", file=sys.stderr)
 
 
 def estimated_qwen4_vram(context, mtp=0):
@@ -198,8 +274,13 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mt
     print(f"Starting {gpu} at {url} (log {logpath})", flush=True)
     log = stack.enter_context(logpath.open("ab"))
     log_start = logpath.stat().st_size
-    daemon = subprocess.Popen([ollama, "serve"], env=env, stdout=log, stderr=log)
-    stack.callback(stop, daemon)
+    token = uuid.uuid4().hex
+    env["PUSHBUTTON_FLEET_WORKER"] = token
+    # Keep Ollama and its inference children in a private process group.
+    # Ctrl-C is handled by the launcher, which owns orderly worker teardown.
+    daemon = subprocess.Popen([ollama, "serve"], env=env, stdout=log, stderr=log,
+                              start_new_session=True)
+    stack.callback(stop_worker, daemon, token)
     for _ in range(120):
         if daemon.poll() is not None:
             raise RuntimeError(f"Ollama exited during startup. See {logpath}")
@@ -319,10 +400,9 @@ def run(args, stack):
                          args.context, args.min_free_vram_mib, args.mtp)
     threads = args.threads or thread_budget(count)
     print(f"CPU threads per runner: {threads}; MTP draft depth: {args.mtp} (coding workers only).", flush=True)
-    # Detect existing listeners before loading models on any card.
-    for port in range(args.port_base, args.port_base + count + 1):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", port))
+    # Keep per-user reservations until after all workers and router exit.
+    lock_ports(stack, args.port_base, count + 1)
+    check_ports(args.port_base, count + 1)
 
     # Check actual filesystem access before any model downloads. The fleet
     # never needs to elevate privileges or replace a system Ollama daemon.
@@ -425,9 +505,16 @@ def main():
     def interrupted(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
     try:
         with ExitStack() as stack:
-            return run(args, stack)
+            try:
+                return run(args, stack)
+            finally:
+                # Do not let repeated Ctrl-C / hangup interrupt teardown.
+                # The foreground Hermes child is still stopped separately.
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    signal.signal(sig, signal.SIG_IGN)
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:

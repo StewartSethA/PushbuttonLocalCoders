@@ -134,6 +134,13 @@ threshold while retaining diagnostics. Other tags and contexts do not have
 a hardcoded minimum. The launcher does not kill existing GPU processes or
 silently reduce an explicitly requested GPU count.
 
+Fleet restarts reuse recently closed TCP ports (without permitting live listener
+replacement) and hold per-user port locks until teardown completes. Each Ollama
+worker runs in its own process group; normal exit, Ctrl-C, SIGTERM, or SIGHUP
+stops that group, including remaining inference children. Unrelated servers and
+model files are not touched. If a real port conflict remains, the launcher names
+the exact port. Hard kills of the launcher itself cannot run its cleanup handler.
+
 The launcher starts one single-slot Ollama daemon per card, pulls missing tags
 into the normal Ollama model store, and checks full GPU residency before
 launching Hermes. Context defaults to `auto`: for the default Qwen4 quant, select a common 64K–512K tier using free VRAM and a conservative context-memory estimate; other models default to 64K. Hermes requires at least 64000. Use `--context N` to override (including 1048576, subject to real fit and the preflight threshold; `--min-free-vram-mib 0` disables that estimate). The router prefers an idle replica with the longest exact hashed message prefix, falling back to least-busy rotation. CPU threads default to available CPUs divided by GPU count, capped at eight. Use `--threads N` to override. Optional `--mtp 3` for Qwen4 creates a local manifest referencing the existing GGUF blobs with `draft_num_predict=3` and verifies actual runner flags. MTP remains opt-in until real hardware tests pass; the classifier retains its original model. If the head is missing or startup fails, use `--mtp 0`. Run `python3 lib/hermes_fleet_bench.py --gpus 12` while the fleet is idle for direct-worker throughput and shared-mapping measurements (no extra downloads). Ports are loopback only, starting at 19280, with the router immediately
