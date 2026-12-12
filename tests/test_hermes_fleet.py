@@ -199,6 +199,60 @@ class FleetTest(unittest.TestCase):
             finally:
                 fleet.stop_worker(proc, token)
 
+    def test_shared_classifier_reserves_coding_capacity(self):
+        from coder_local_lb import Pool
+        import threading
+        pool = Pool([{"url": "one"}], least_busy=True, max_inflight=1)
+        first = pool.next()
+        admitted = threading.Event()
+        def request():
+            second = pool.next()
+            admitted.set()
+            pool.release(second)
+        t = threading.Thread(target=request)
+        t.start()
+        try:
+            self.assertFalse(admitted.wait(.1))
+        finally:
+            pool.release(first)
+            t.join(2)
+        self.assertTrue(admitted.is_set())
+        self.assertGreater(fleet.estimated_qwen4_vram(65536, slots=2), fleet.estimated_qwen4_vram(65536))
+
+    def test_single_gpu_wires_same_model_and_two_slots(self):
+        from types import SimpleNamespace
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = SimpleNamespace(gpus=1, port_base=32000, model="tiny", approval_model="tiny",
+                context=65536, min_free_vram_mib=None, mtp=0, threads=1,
+                log_dir=root, ollama_no_update=True, tui=False)
+            captured = {}
+            def fake_popen(*args, **kwargs):
+                from unittest.mock import Mock
+                captured.update(json.loads((Path(kwargs["env"]["HERMES_HOME"]) / "config.yaml").read_text()))
+                proc = Mock()
+                proc.wait.return_value = 0
+                proc.poll.return_value = 0
+                return proc
+            with patch.object(fleet.shutil, "which", return_value="present"), \
+                 patch.object(fleet.subprocess, "check_output", return_value="GPU-a\n"), \
+                 patch.object(fleet, "gpu_memory_preflight", return_value=65536), \
+                 patch.object(fleet, "lock_ports"), patch.object(fleet, "check_ports"), \
+                 patch.object(fleet, "ensure_hermes", return_value="hermes"), \
+                 patch.object(fleet, "legacy_gpu_arches", return_value=[]), \
+                 patch.object(fleet, "ensure_ollama", return_value="ollama"), \
+                 patch.object(fleet, "start_worker", return_value=("http://127.0.0.1:32000", "tiny")) as worker, \
+                 patch.object(fleet, "ThreadingHTTPServer") as server, \
+                 patch.object(fleet.subprocess, "Popen", side_effect=fake_popen), \
+                 patch.dict(os.environ, {"OLLAMA_MODELS": str(root)}), ExitStack() as stack:
+                server.return_value.server_port = 32001
+                self.assertEqual(fleet.run(args, stack), 0)
+                self.assertEqual(worker.call_args.args[-1], 2)
+                self.assertEqual(captured["auxiliary"]["approval"]["base_url"], "http://127.0.0.1:32000/v1")
+                self.assertEqual(captured["model"]["base_url"], "http://127.0.0.1:32001/v1")
+                self.assertEqual(captured["approvals"]["mode"], "smart")
+
     def test_sixteen_gpu_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

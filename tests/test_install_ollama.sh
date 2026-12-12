@@ -42,6 +42,15 @@ source "$ROOT/lib/install_ollama.sh"
     [[ "$OLLAMA_HOST" == http://127.0.0.1:11437 ]]
 )
 
+(
+    detect_os() { echo mac; }
+    tui_info() { :; }
+    export PUSHBUTTON_QUICK_PRIVATE_OLLAMA=1 OLLAMA_NUM_PARALLEL=2 OLLAMA_HOST=http://127.0.0.1:11434
+    prepare_ollama_local_endpoint
+    [[ "$OLLAMA_PRIVATE_GPU_DAEMON" == 1 && "$OLLAMA_HOST" != http://127.0.0.1:11434 ]]
+    [[ "$OLLAMA_NUM_PARALLEL" == 2 ]]
+)
+
 REMOTE_PAYLOAD='{"models":[{"name":"qwen3.8:27b"}]}'
 CURL_URL_FILE="$(mktemp)"
 trap 'rm -f "$CURL_URL_FILE"' EXIT

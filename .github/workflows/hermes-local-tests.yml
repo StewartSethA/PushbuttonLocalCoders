@@ -12,6 +12,11 @@ on:
       - lib/ollama_legacy_cuda.py
       - tests/test_ollama_legacy_cuda.py
       - lib/install_ollama.sh
+      - lib/install_claude.sh
+      - install.sh
+      - lib/ollama_parallel_probe.py
+      - tests/test_ollama_parallel_probe.py
+      - tests/test_native_claude_ollama.py
       - tests/test_install_ollama.sh
       - tests/test_hermes_fleet.py
       - tests/test_ollama_user_install.py
@@ -36,6 +41,11 @@ on:
       - lib/ollama_legacy_cuda.py
       - tests/test_ollama_legacy_cuda.py
       - lib/install_ollama.sh
+      - lib/install_claude.sh
+      - install.sh
+      - lib/ollama_parallel_probe.py
+      - tests/test_ollama_parallel_probe.py
+      - tests/test_native_claude_ollama.py
       - tests/test_install_ollama.sh
       - tests/test_hermes_fleet.py
       - tests/test_ollama_user_install.py
@@ -63,4 +73,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_hermes_fleet.py -v
           python3 -m unittest discover -s tests -p test_hermes_fleet_bench.py -v
           python3 -m unittest discover -s tests -p test_ollama_legacy_cuda.py -v
+          bash -n install.sh lib/install_claude.sh lib/install_ollama.sh
+          python3 -m unittest discover -s tests -p test_ollama_parallel_probe.py -v
+          python3 -m unittest discover -s tests -p test_native_claude_ollama.py -v
           bash tests/test_install_ollama.sh

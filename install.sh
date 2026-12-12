@@ -235,6 +235,11 @@ Options:
   --framework <name>   Benchmark framework: ollama or ollama-cpu
   --run-benchmark      Force the post-setup benchmark in quick mode
   --skip-benchmark     Skip the post-setup benchmark prompt
+  --slots N            Quick Claude Ollama parallel slots (default: 2)
+  --context N          Quick Claude Ollama context per slot (default: 65536)
+  --permission-mode M  Pass permission mode to Claude Code
+  --continue           Resume the latest local Claude conversation
+  --resume ID          Resume a specific local Claude conversation
   --context-sweep      Run the longer context sweep after the quick benchmark
 
 Environment:
@@ -277,6 +282,15 @@ while [[ $# -gt 0 ]]; do
         --interval)        MONITOR_INTERVAL="$2" ; shift 2 ;;
         --model)           [[ $# -ge 2 && "$2" != --* && "$2" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./:-]*$ ]] || { tui_error "--model requires a valid Ollama model tag"; exit 2; }
                            SELECTED_MODEL="$2"; MODEL_EXPLICIT=true; shift 2 ;;
+        --slots)           [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || { tui_error "Invalid --slots"; exit 2; }
+                           export PUSHBUTTON_QUICK_SLOTS="$2"; shift 2 ;;
+        --context)         [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || { tui_error "Invalid --context"; exit 2; }
+                           export PUSHBUTTON_QUICK_CONTEXT="$2"; shift 2 ;;
+        --permission-mode) [[ ${2:-} =~ ^[a-zA-Z]+$ ]] || { tui_error "Invalid permission mode"; exit 2; }
+                           export PUSHBUTTON_QUICK_PERMISSION_MODE="$2"; shift 2 ;;
+        --continue)        export PUSHBUTTON_QUICK_CONTINUE=1; shift ;;
+        --resume)          [[ -n "${2:-}" && "$2" != --* ]] || { tui_error "--resume requires a session ID"; exit 2; }
+                           export PUSHBUTTON_QUICK_RESUME="$2"; shift 2 ;;
         --framework)       BENCHMARK_FRAMEWORK="$2" ; shift 2 ;;
         --run-benchmark)   RUN_BENCHMARK="yes"      ; shift ;;
         --skip-benchmark)  RUN_BENCHMARK="no"       ; shift ;;
@@ -308,7 +322,27 @@ mode_quick() {
     while IFS= read -r model_tag; do
         [[ -n "$model_tag" ]] && requested_models+=("$model_tag")
     done < <(collect_requested_models)
+    # A server's parallelism is a launch-time setting, not a client variable.
+    # Quick Claude owns its local daemon rather than silently reusing a one-slot app.
+    export PUSHBUTTON_QUICK_PRIVATE_OLLAMA=1
+    export OLLAMA_NUM_PARALLEL="${PUSHBUTTON_QUICK_SLOTS:-2}"
+    export OLLAMA_CONTEXT_LENGTH="${PUSHBUTTON_QUICK_CONTEXT:-65536}"
+    export OLLAMA_MAX_LOADED_MODELS=1
+    export OLLAMA_FLASH_ATTENTION=1
+    export OLLAMA_KV_CACHE_TYPE="${OLLAMA_KV_CACHE_TYPE:-q8_0}"
+    if [[ "$OLLAMA_NUM_PARALLEL" == 1 && "${PUSHBUTTON_QUICK_PERMISSION_MODE:-}" == auto ]]; then
+        tui_error "Auto mode needs classifier capacity: use --slots 2 or more."
+        return 1
+    fi
     setup_ollama "${requested_models[@]}" || return 1
+    if [[ "${OLLAMA_PRIVATE_GPU_DAEMON:-0}" == 1 && "$OLLAMA_NUM_PARALLEL" -ge 2 ]]; then
+        python3 "$LIB_DIR/ollama_parallel_probe.py" "$(ollama_api_base)" "$SELECTED_MODEL" --anthropic || return 1
+    elif is_remote_ollama; then
+        tui_warn "Remote Ollama capacity is controlled by its operator; checking parallel inference."
+        if [[ "$OLLAMA_NUM_PARALLEL" -ge 2 ]]; then
+            python3 "$LIB_DIR/ollama_parallel_probe.py" "$(ollama_api_base)" "$SELECTED_MODEL" --anthropic || return 1
+        fi
+    fi
 
     # 3. Record estimated vs actual PP/TG
     if [[ "$MODEL_EXPLICIT" != true && "$RUN_BENCHMARK" != no ]]; then

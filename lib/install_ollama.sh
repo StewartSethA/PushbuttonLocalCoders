@@ -154,18 +154,34 @@ ensure_ollama_installed() {
 # limit. Do not reuse an unverified daemon on a host with >=16 NVIDIA devices.
 # An explicitly narrow CUDA mask is honored; otherwise the quick single-agent
 # path uses one GPU. The separate fleet launcher supplies one daemon per card.
+private_ollama_endpoint() {
+    local port
+    port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')" || return 1
+    export OLLAMA_HOST="http://127.0.0.1:$port"
+    OLLAMA_PRIVATE_GPU_DAEMON=1
+    tui_info "Isolated Ollama endpoint: $OLLAMA_HOST (parallel=${OLLAMA_NUM_PARALLEL:-backend default}, context=${OLLAMA_CONTEXT_LENGTH:-backend default})"
+}
+
 prepare_ollama_local_endpoint() {
     OLLAMA_PRIVATE_GPU_DAEMON=0
-    [[ "$(detect_os)" == linux ]] || return 0
-    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    if [[ "$(detect_os)" != linux ]] || ! command -v nvidia-smi >/dev/null 2>&1; then
+        if [[ "${PUSHBUTTON_QUICK_PRIVATE_OLLAMA:-0}" == 1 ]]; then private_ollama_endpoint || return 1; fi
+        return 0
+    fi
     local devices gpu count=0 mask_count=0 item
     local -a all_devices=() selected=()
-    devices="$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null)" || return 0
+    if ! devices="$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null)"; then
+        if [[ "${PUSHBUTTON_QUICK_PRIVATE_OLLAMA:-0}" == 1 ]]; then private_ollama_endpoint || return 1; fi
+        return 0
+    fi
     while IFS= read -r gpu; do
         [[ -n "$gpu" ]] && all_devices+=("$gpu")
     done <<< "$devices"
     count=${#all_devices[@]}
-    (( count >= 16 )) || return 0
+    if (( count < 16 )); then
+        if [[ "${PUSHBUTTON_QUICK_PRIVATE_OLLAMA:-0}" == 1 ]]; then private_ollama_endpoint || return 1; fi
+        return 0
+    fi
     if [[ "${CUDA_VISIBLE_DEVICES+x}" == x ]]; then
         if [[ -n "$CUDA_VISIBLE_DEVICES" && "$CUDA_VISIBLE_DEVICES" != -1 ]]; then
             IFS=, read -r -a selected <<< "$CUDA_VISIBLE_DEVICES"
@@ -182,11 +198,7 @@ prepare_ollama_local_endpoint() {
     export OLLAMA_VULKAN=0 GGML_VK_VISIBLE_DEVICES=-1 OLLAMA_SCHED_SPREAD=false
     # The old daemon may have been started before the mask was set. A fresh
     # loopback port avoids silently reconnecting to it or modifying its state.
-    local port
-    port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')" || return 1
-    export OLLAMA_HOST="http://127.0.0.1:$port"
-    OLLAMA_PRIVATE_GPU_DAEMON=1
-    tui_info "Isolated Ollama endpoint: $OLLAMA_HOST (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<none>})"
+    private_ollama_endpoint
 }
 
 cleanup_private_ollama() {
@@ -223,11 +235,14 @@ start_ollama_service() {
     if [[ "$OLLAMA_PRIVATE_GPU_DAEMON" == 1 ]]; then logfile="$logdir/serve-${endpoint##*:}.log"; fi
     (umask 077; : >> "$logfile") || return 1
     export OLLAMA_HOST="$endpoint"
-    nohup ollama serve >>"$logfile" 2>&1 &
+    nohup ollama serve </dev/null >>"$logfile" 2>&1 &
     local pid=$!
     if [[ "$OLLAMA_PRIVATE_GPU_DAEMON" == 1 ]]; then
         OLLAMA_PRIVATE_GPU_PID="$pid"
         trap cleanup_private_ollama EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
     else
         disown "$pid" 2>/dev/null || true
     fi

@@ -22,6 +22,7 @@ run_claude_on_tty(){
     printf 'ENDPOINT:%s\n' "$ANTHROPIC_BASE_URL"
     printf 'TOKEN:%s\n' "$ANTHROPIC_AUTH_TOKEN"
     printf 'API_KEY:%s\n' "$ANTHROPIC_API_KEY"
+    printf 'CLIENT_CLASSIFIER:%s MODEL:%s\n' "$CLAUDE_CODE_AUTO_MODE_SERVER" "$CLAUDE_CODE_AUTO_MODE_MODEL"
     return "$3"  # replaced below with test exit status
 }
 '''
@@ -34,6 +35,8 @@ run_claude_on_tty(){
             shell += '\nlaunch_interactive_claude_session qwen4 "$HOME"\n'
             env = dict(os.environ, HOME=tmp, PUSHBUTTON_CONFIG_DIR=tmp,
                        OLLAMA_HOST="127.0.0.1:11434", ANTHROPIC_API_KEY="cloud-secret")
+            env.pop("CLAUDE_CODE_AUTO_MODE_SERVER", None)
+            env.pop("CLAUDE_CODE_AUTO_MODE_MODEL", None)
             return subprocess.run(["bash", "-c", shell, "test", str(ROOT)],
                                   env=env, text=True, capture_output=True)
 
@@ -44,6 +47,7 @@ run_claude_on_tty(){
         self.assertIn("ENDPOINT:http://127.0.0.1:11434", result.stdout)
         self.assertIn("TOKEN:ollama", result.stdout)
         self.assertIn("API_KEY:\n", result.stdout)
+        self.assertIn("CLIENT_CLASSIFIER:0 MODEL:qwen4", result.stdout)
         self.assertNotIn("cloud-secret", result.stdout)
 
     def test_missing_claude_is_failure_not_chat(self):

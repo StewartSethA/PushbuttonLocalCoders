@@ -296,7 +296,23 @@ launch_interactive_claude_session() {
         export ANTHROPIC_DEFAULT_SONNET_MODEL="$model_tag"
         export ANTHROPIC_DEFAULT_OPUS_MODEL="$model_tag"
         export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-        run_claude_on_tty --model "$model_tag"
+        # Ollama has no Anthropic-hosted command-safety classifier.
+        # Use Claude's real client-side classifier, never disable approvals.
+        export CLAUDE_CODE_AUTO_MODE_SERVER="${CLAUDE_CODE_AUTO_MODE_SERVER:-0}"
+        export CLAUDE_CODE_AUTO_MODE_MODEL="${CLAUDE_CODE_AUTO_MODE_MODEL:-$model_tag}"
+        export CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY="${CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY:-1}"
+        export API_TIMEOUT_MS="${API_TIMEOUT_MS:-1800000}"
+        export CLAUDE_STREAM_IDLE_TIMEOUT_MS="${CLAUDE_STREAM_IDLE_TIMEOUT_MS:-900000}"
+        local -a launch_args=(--model "$model_tag")
+        if [[ -n "${PUSHBUTTON_QUICK_PERMISSION_MODE:-}" ]]; then
+            launch_args+=(--permission-mode "$PUSHBUTTON_QUICK_PERMISSION_MODE")
+        fi
+        if [[ -n "${PUSHBUTTON_QUICK_RESUME:-}" ]]; then
+            launch_args+=(--resume "$PUSHBUTTON_QUICK_RESUME")
+        elif [[ "${PUSHBUTTON_QUICK_CONTINUE:-0}" == 1 ]]; then
+            launch_args+=(--continue)
+        fi
+        run_claude_on_tty "${launch_args[@]}"
     )
 }
 

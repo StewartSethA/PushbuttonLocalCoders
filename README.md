@@ -80,7 +80,7 @@ Hermes setup is non-interactive and skips browser/computer-use downloads and the
 ```
 
 The installed `hermes-local` command accepts the same arguments. Omit
-`--gpus` to use up to 16 visible cards (minimum two). To pick the devices,
+`--gpus` to use up to 16 visible cards (minimum one). With `--gpus 1`, the same model serves coding and smart approvals with two inference slots and the coding router admits only one request at a time. A real concurrent token-stream probe must pass; the classifier still uses its normal smart-approval policy. Direct access to the worker can bypass this admission limit. To pick the devices,
 set `CUDA_VISIBLE_DEVICES` to comma-separated GPU indices or full UUIDs.
 The last selected card serves smart approvals directly. The remaining cards
 serve coding requests through the bundled least-busy router. A 16-card run
@@ -113,6 +113,8 @@ opening Claude. This avoids the GGML scheduler's historical 16-backend limit
 including CPU. The isolated quick daemon is stopped on installer exit.
 Use the Hermes fleet below for 16 independently served GPUs.
 
+Quick Claude (`install.sh --quick --model qwen4`) now owns a private local Ollama daemon with two slots and 65536 context per slot by default, on macOS and Linux, without changing or killing existing daemons. It verifies two overlapping Anthropic-compatible token streams and sets `CLAUDE_CODE_AUTO_MODE_SERVER=0` for the real client-side classifier. `--slots N`, `--context N`, `--permission-mode auto`, `--continue` and `--resume ID` are supported. Close the old Claude session first, and if its original Ollama daemon still has the model loaded, unload only that idle model with `ollama stop TAG` to avoid duplicated weights. Remote endpoints remain operator-controlled. Two slots are not a strict classifier reservation for native Claude; tool-use concurrency defaults to one. The probe proves transport concurrency, not classifier verdict quality.
+
 The bare `qwen4` alias (also the fleet default when no model is supplied)
 selects `fabricaai/qwen4-unsloth:ud-iq3_s-q8`, a third-party Ollama packaging
 of Unsloth's UD-IQ3_S core and Q8_0 Engram (~40 GB total, ~18 GB GPU weights).
@@ -141,7 +143,7 @@ stops that group, including remaining inference children. Unrelated servers and
 model files are not touched. If a real port conflict remains, the launcher names
 the exact port. Hard kills of the launcher itself cannot run its cleanup handler.
 
-The launcher starts one single-slot Ollama daemon per card, pulls missing tags
+The multi-GPU launcher starts one single-slot Ollama daemon per card, pulls missing tags
 into the normal Ollama model store, and checks full GPU residency before
 launching Hermes. Context defaults to `auto`: for the default Qwen4 quant, select a common 64K–512K tier using free VRAM and a conservative context-memory estimate; other models default to 64K. Hermes requires at least 64000. Use `--context N` to override (including 1048576, subject to real fit and the preflight threshold; `--min-free-vram-mib 0` disables that estimate). The router prefers an idle replica with the longest exact hashed message prefix, falling back to least-busy rotation. CPU threads default to available CPUs divided by GPU count, capped at eight. Use `--threads N` to override. Optional `--mtp 3` for Qwen4 creates a local manifest referencing the existing GGUF blobs with `draft_num_predict=3` and verifies actual runner flags. MTP remains opt-in until real hardware tests pass; the classifier retains its original model. If the head is missing or startup fails, use `--mtp 0`. Run `python3 lib/hermes_fleet_bench.py --gpus 12` while the fleet is idle for direct-worker throughput and shared-mapping measurements (no extra downloads). Ports are loopback only, starting at 19280, with the router immediately
 after the workers. Choose another range with `--port-base`.

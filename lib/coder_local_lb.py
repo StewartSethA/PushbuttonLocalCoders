@@ -45,7 +45,7 @@ def prefix_score(a, b):
 
 
 class Pool:
-    def __init__(self, backends: list[dict], least_busy=False, prefix_affinity=False):
+    def __init__(self, backends: list[dict], least_busy=False, prefix_affinity=False, max_inflight=None):
         if not backends:
             raise ValueError("at least one backend is required")
         self.backends = backends
@@ -55,8 +55,11 @@ class Pool:
         self._prefix = {} if least_busy and prefix_affinity else None
         self._hits = 0
         self._requests = 0
+        self._admission = threading.BoundedSemaphore(max_inflight) if max_inflight else None
 
     def next(self, fingerprint=()) -> dict:
+        if self._admission is not None:
+            self._admission.acquire()
         with self._lock:
             order = [(self._i + j) % len(self.backends) for j in range(len(self.backends))]
             if self._active is not None:
@@ -89,6 +92,8 @@ class Pool:
                     else:
                         self._prefix.pop(key, None)
                 self._active[key] -= 1
+        if self._admission is not None:
+            self._admission.release()
 
     def stats(self):
         with self._lock:
@@ -141,6 +146,8 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("content-length", "0"))
             raw = self.rfile.read(n)
             body = json.loads(raw or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("request must be a JSON object")
         except Exception as exc:
             return self._json(400, {"error": {"message": f"bad JSON: {exc}"}})
 

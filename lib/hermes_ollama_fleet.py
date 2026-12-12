@@ -24,6 +24,7 @@ from urllib.error import HTTPError
 from coder_local_lb import Handler, Pool, ThreadingHTTPServer
 from ollama_user_install import ensure_ollama, writable_directory
 from ollama_legacy_cuda import legacy_gpu_arches, ensure_legacy_ollama
+from ollama_parallel_probe import verify_overlap
 
 
 # Prefer the published 40 GB Q8_0 Engram build over the 57 GB BF16 build.
@@ -160,16 +161,16 @@ def stop_worker(process, token):
         print(f"Worker {pgid} has not exited; inspect it before restarting.", file=sys.stderr)
 
 
-def estimated_qwen4_vram(context, mtp=0):
+def estimated_qwen4_vram(context, mtp=0, slots=1):
     # Measured V100 estimate: 17864 MiB at 65536, with ~918 MiB
     # context buffers. Include headroom and conservative context growth.
-    return 18432 + math.ceil(max(0, context - 65536) / 1024) * 16 + (2048 if mtp else 0)
+    return 18432 + math.ceil(max(0, context * slots - 65536) / 1024) * 16 + (2048 if mtp else 0)
 
 
-def auto_context(free_mib, mtp=0):
+def auto_context(free_mib, mtp=0, slots=1):
     # Never silently try 1M: the 32GB V100 needs real measurements at that size.
     for context in (524288, 262144, 131072, 65536):
-        if free_mib >= estimated_qwen4_vram(context, mtp):
+        if free_mib >= estimated_qwen4_vram(context, mtp, slots):
             return context
     return 65536
 
@@ -206,15 +207,16 @@ def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, 
     print(f"VRAM preflight: {len(devices)} GPU(s), free "
           f"{min(memory[gpu][1] for gpu in devices)}–"
           f"{max(memory[gpu][1] for gpu in devices)} MiB.", flush=True)
+    shared = len(devices) == 1
     if context == "auto":
-        context = auto_context(min(memory[gpu][1] for gpu in devices), mtp) if model == QWEN4_FLEET_DEFAULT else 65536
+        context = auto_context(min(memory[gpu][1] for gpu in devices), mtp, 2 if shared else 1) if model == QWEN4_FLEET_DEFAULT else 65536
         print(f"Automatic common context: {context} tokens (estimated fit; inference will validate).", flush=True)
     blocked = []
     for i, gpu in enumerate(devices):
         tag = approval_model if i == len(devices) - 1 else model
         threshold = minimum
         if threshold is None and tag == QWEN4_FLEET_DEFAULT:
-            threshold = estimated_qwen4_vram(context, mtp if i != len(devices) - 1 else 0)
+            threshold = estimated_qwen4_vram(context, mtp if shared or i != len(devices) - 1 else 0, 2 if shared else 1)
         total, free = memory[gpu]
         if threshold is not None and free < threshold:
             blocked.append(f"{gpu}: {free}/{total} MiB free (need ~{threshold})")
@@ -254,11 +256,11 @@ def prepare_mtp_model(url, model, tags, depth):
     return alias
 
 
-def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mtp=0):
+def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mtp=0, slots=1):
     url = f"http://127.0.0.1:{port}"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, OLLAMA_HOST=url,
                OLLAMA_VULKAN="0", GGML_VK_VISIBLE_DEVICES="-1", OLLAMA_SCHED_SPREAD="false",
-               OLLAMA_CONTEXT_LENGTH=str(context), OLLAMA_NUM_PARALLEL="1",
+               OLLAMA_CONTEXT_LENGTH=str(context), OLLAMA_NUM_PARALLEL=str(slots),
                OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_KEEP_ALIVE="-1")
     if threads:
         env["LLAMA_ARG_THREADS"] = str(threads)
@@ -331,6 +333,8 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mt
         if not re.search(r"--spec-type[ =]+draft-mtp", fresh) or not re.search(r"--spec-draft-n-max[ =]+" + str(mtp) + r"\b", fresh):
             raise RuntimeError(f"MTP{mtp} was requested but runner command did not confirm it; see {logpath}. Use --mtp 0 to revert.")
         print(f"MTP{mtp} launch flags verified on {gpu}; actual acceptance requires benchmarking.", flush=True)
+    if slots > 1:
+        verify_overlap(url, model)
     return url, model
 
 
@@ -392,8 +396,13 @@ def run(args, stack):
                 raise RuntimeError("CUDA_VISIBLE_DEVICES must contain GPU indices or full NVIDIA GPU UUIDs.")
         devices = selected
     count = min(len(devices), 16) if args.gpus is None else args.gpus
-    if not 2 <= count <= min(16, len(devices)) or len(set(devices[:count])) != count:
-        raise RuntimeError("Select 2–16 distinct available GPUs, including one for approvals.")
+    if not 1 <= count <= min(16, len(devices)) or len(set(devices[:count])) != count:
+        raise RuntimeError("Select 1–16 distinct available GPUs.")
+    shared = count == 1
+    if shared and args.approval_model != args.model:
+        raise RuntimeError("Single-GPU shared approvals require the same model as coding.")
+    if shared:
+        print("Single GPU: two inference slots; coding router admits one request at a time, leaving capacity for smart approvals.", flush=True)
     if not 1 <= args.port_base <= 65535 - count:
         raise RuntimeError("Invalid port range or context length.")
     args.context = gpu_memory_preflight(devices[:count], args.model, args.approval_model,
@@ -424,15 +433,16 @@ def run(args, stack):
     for i, gpu in enumerate(devices[:count]):
         model = args.approval_model if i == count - 1 else args.model
         url, served = start_worker(stack, gpu, args.port_base + i, model, args.context, logdir, ollama,
-                                   threads, args.mtp if i != count - 1 else 0)
+                                   threads, args.mtp if shared or i != count - 1 else 0, 2 if shared else 1)
         urls.append(url)
         served_models.append(served)
-    approval_url = urls.pop()
-    approval_model = served_models.pop()
+    approval_url = urls[0] if shared else urls.pop()
+    approval_model = served_models[0] if shared else served_models.pop()
     router = ThreadingHTTPServer(("127.0.0.1", args.port_base + count), Handler)
     stack.callback(router.server_close)
     router.pool = Pool([{"model": args.model, "alias": served, "url": url, "context_length": args.context}
-                        for url, served in zip(urls, served_models)], least_busy=True, prefix_affinity=True)
+                        for url, served in zip(urls, served_models)], least_busy=True, prefix_affinity=True,
+                       max_inflight=1 if shared else None)
     router.verbose = False
     threading.Thread(target=router.serve_forever, daemon=True).start()
     stack.callback(router.shutdown)
@@ -469,7 +479,7 @@ def run(args, stack):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", nargs="?", default="qwen4", help="model tag (default: qwen4, resolves to Unsloth UD-IQ3_S + Q8_0 Engram)")
-    parser.add_argument("--gpus", type=int, help="total GPU count, including the reviewer (default: up to 16 visible GPUs)")
+    parser.add_argument("--gpus", type=int, help="total GPU count (1 shares two slots; 2–16 reserve a reviewer GPU)")
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
     parser.add_argument("--context", default="auto", help="tokens or auto (Qwen4 up to 512K; other models 64K)")
     parser.add_argument("--mtp", type=int, default=0, choices=range(0, 7), metavar="0-6",
