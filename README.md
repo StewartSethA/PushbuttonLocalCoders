@@ -126,6 +126,14 @@ runner logs proving all layers are on GPU rather than comparing total bytes
 to VRAM bytes. The default is a quality/fit choice, not a measured fastest
 quant on every GPU.
 
+Before starting workers, the fleet reports free VRAM across all selected GPUs.
+The default Qwen4 64K configuration requires at least 18432 MiB free per GPU
+(a conservative preflight estimate; actual inference still validates fit).
+Use `--min-free-vram-mib` to set a different threshold, or 0 to disable the
+threshold while retaining diagnostics. Other tags and contexts do not have
+a hardcoded minimum. The launcher does not kill existing GPU processes or
+silently reduce an explicitly requested GPU count.
+
 The launcher starts one single-slot Ollama daemon per card, pulls missing tags
 into the normal Ollama model store, and checks full GPU residency before
 launching Hermes. Context defaults to 65536 tokens. Hermes requires at least 64000. Use `--context N` to change

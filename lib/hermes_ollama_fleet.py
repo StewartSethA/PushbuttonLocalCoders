@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from urllib.request import urlopen, Request
+from urllib.error import HTTPError
 
 from coder_local_lb import Handler, Pool, ThreadingHTTPServer
 from ollama_user_install import ensure_ollama, writable_directory
@@ -81,6 +82,49 @@ def stop(process):
             process.wait()
 
 
+def gpu_memory_preflight(devices, model, approval_model, context, minimum=None):
+    """Check available, not nominal, VRAM before starting any model workers.
+
+    The default threshold is a conservative estimate for the known Qwen4
+    variant at 64K context, not a guarantee that every runtime will fit.
+    Other tags/contexts require an explicit threshold for a hard preflight.
+    """
+    raw = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=uuid,memory.total,memory.free",
+         "--format=csv,noheader,nounits"], text=True)
+    memory = {}
+    for line in raw.splitlines():
+        fields = [part.strip() for part in line.split(",")]
+        if len(fields) == 3:
+            try:
+                memory[fields[0]] = (int(fields[1]), int(fields[2]))
+            except ValueError:
+                continue
+    missing = [gpu for gpu in devices if gpu not in memory]
+    if missing:
+        raise RuntimeError("Cannot query free VRAM for selected GPU(s): " + ", ".join(missing))
+    print(f"VRAM preflight: {len(devices)} GPU(s), free "
+          f"{min(memory[gpu][1] for gpu in devices)}–"
+          f"{max(memory[gpu][1] for gpu in devices)} MiB.", flush=True)
+    blocked = []
+    for i, gpu in enumerate(devices):
+        tag = approval_model if i == len(devices) - 1 else model
+        threshold = minimum
+        if threshold is None and tag == QWEN4_FLEET_DEFAULT and 64000 <= context <= 65536:
+            threshold = 18432  # observed estimate ~17864 MiB; reserve modest headroom
+        total, free = memory[gpu]
+        if threshold is not None and free < threshold:
+            blocked.append(f"{gpu}: {free}/{total} MiB free (need ~{threshold})")
+    if blocked:
+        detail = "\n".join(blocked[:4])
+        if len(blocked) > 4:
+            detail += f"\n... and {len(blocked) - 4} more"
+        raise RuntimeError(f"Insufficient free VRAM on {len(blocked)}/{len(devices)} requested GPUs:\n"
+                           f"{detail}\n"
+                           "Inspect nvidia-smi and free only GPUs you control, or explicitly select fewer GPUs. "
+                           "No existing processes were stopped.")
+
+
 def start_worker(stack, gpu, port, model, context, logdir, ollama):
     url = f"http://127.0.0.1:{port}"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, OLLAMA_HOST=url,
@@ -118,6 +162,14 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama):
     try:
         probe = api(url, "/api/generate", {"model": model, "prompt": "Hi", "stream": False,
                                    "keep_alive": -1, "options": {"num_ctx": context, "num_predict": 1}}, timeout=300)
+    except HTTPError as exc:
+        body = exc.read(8192).decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(body).get("error", body)
+        except (ValueError, AttributeError):
+            detail = body
+        raise RuntimeError(f"Inference probe failed for {model} on {gpu}: "
+                           f"HTTP {exc.code}: {str(detail)[:500]}. See {logpath}") from exc
     except OSError as exc:
         raise RuntimeError(f"Inference probe failed for {model} on {gpu}. See {logpath}: {exc}") from exc
     loaded = api(url, "/api/ps")["models"]
@@ -197,6 +249,8 @@ def run(args, stack):
         raise RuntimeError("Select 2–16 distinct available GPUs, including one for approvals.")
     if not 1 <= args.port_base <= 65535 - count:
         raise RuntimeError("Invalid port range or context length.")
+    gpu_memory_preflight(devices[:count], args.model, args.approval_model,
+                         args.context, args.min_free_vram_mib)
     # Detect existing listeners before loading models on any card.
     for port in range(args.port_base, args.port_base + count + 1):
         with socket.socket() as probe:
@@ -265,6 +319,8 @@ def main():
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
     parser.add_argument("--context", type=int, default=65536)
     parser.add_argument("--port-base", type=int, default=19280)
+    parser.add_argument("--min-free-vram-mib", type=int,
+                        help="per-GPU minimum free VRAM; default Qwen4 at 64K: 18432 MiB; 0 disables threshold")
     parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get(
         "CLAUDE_LOCAL_STATE", "~/.local/share/pushbutton/claude-local")) / "hermes-fleet-logs")
     parser.add_argument("--tui", action="store_true")
@@ -273,6 +329,8 @@ def main():
     args = parser.parse_args()
     if args.context < 64000:
         parser.error("Hermes requires --context of at least 64000 tokens")
+    if args.min_free_vram_mib is not None and args.min_free_vram_mib < 0:
+        parser.error("--min-free-vram-mib must be nonnegative")
     requested = args.model
     args.model = resolve_fleet_model(args.model)
     args.approval_model = resolve_fleet_model(args.approval_model or args.model)

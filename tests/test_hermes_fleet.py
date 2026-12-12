@@ -83,6 +83,28 @@ class FleetTest(unittest.TestCase):
             self.assertIn("--no-gateway-service", calls[1])
             self.assertNotIn("sudo", calls[1])
 
+    def test_qwen4_preflight_rejects_occupied_card(self):
+        with patch.object(fleet.subprocess, "check_output",
+                          return_value="GPU-a, 32501, 3599\nGPU-b, 32501, 30000\n"):
+            with self.assertRaisesRegex(RuntimeError, "Insufficient free VRAM on 1/2"):
+                fleet.gpu_memory_preflight(["GPU-a", "GPU-b"],
+                    fleet.QWEN4_FLEET_DEFAULT, fleet.QWEN4_FLEET_DEFAULT, 65536)
+            fleet.gpu_memory_preflight(["GPU-a", "GPU-b"],
+                    fleet.QWEN4_FLEET_DEFAULT, fleet.QWEN4_FLEET_DEFAULT, 65536, 0)
+
+    def test_qwen4_preflight_accepts_idle_cards(self):
+        with patch.object(fleet.subprocess, "check_output",
+                          return_value="GPU-a, 32501, 30000\nGPU-b, 32501, 31000\n"):
+            fleet.gpu_memory_preflight(["GPU-a", "GPU-b"],
+                fleet.QWEN4_FLEET_DEFAULT, fleet.QWEN4_FLEET_DEFAULT, 65536)
+
+    def test_preflight_preserves_other_model_choice(self):
+        with patch.object(fleet.subprocess, "check_output",
+                          return_value="GPU-a, 32501, 3599\nGPU-b, 32501, 30000\n"):
+            fleet.gpu_memory_preflight(["GPU-a", "GPU-b"], "tiny", "tiny", 65536)
+            with self.assertRaisesRegex(RuntimeError, "Insufficient"):
+                fleet.gpu_memory_preflight(["GPU-a", "GPU-b"], "tiny", "tiny", 65536, 4000)
+
     def test_sixteen_gpu_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -91,7 +113,7 @@ class FleetTest(unittest.TestCase):
                 path.write_text("#!/usr/bin/env python3\n" + script)
                 path.chmod(0o755)
 
-            executable("nvidia-smi", "import sys\nfor i in range(16): print('GPU-' + str(i) + (', 570.1, 7.0' if 'driver_version' in ' '.join(sys.argv) else ''))")
+            executable("nvidia-smi", "import sys\nfor i in range(16): print('GPU-' + str(i) + (', 570.1, 7.0' if 'driver_version' in ' '.join(sys.argv) else ', 32768, 32000' if 'memory.free' in ' '.join(sys.argv) else ''))")
             executable("ollama", """
 import json, os, sys
 if "--version" in sys.argv:
