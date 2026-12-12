@@ -430,6 +430,82 @@ def verify_process_guard(hermes, env):
     print("Process guard verified by Hermes dry-run evaluator; no commands executed.", flush=True)
 
 
+def fleet_session_home(args, stack):
+    """Keep user sessions after worker shutdown; isolate disposable tests."""
+    if getattr(args, "self_test", False):
+        return Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pushbutton-hermes-test-")))
+    requested = getattr(args, "fleet_home", None)
+    resume = getattr(args, "resume", None)
+    if requested is None:
+        if resume:
+            raise RuntimeError("--resume requires --fleet-home pointing to a saved fleet directory.")
+        root = Path(os.environ.get("PUSHBUTTON_FLEET_STATE_DIR",
+                    str(Path.home() / ".local/state/pushbutton/hermes-fleets"))).expanduser()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        home = Path(tempfile.mkdtemp(prefix="session-", dir=root))
+    else:
+        home = Path(requested).expanduser().absolute()
+        if home.is_symlink():
+            raise RuntimeError("Fleet home must not be a symlink.")
+        if resume and not (home / ".pushbutton-fleet").is_file():
+            raise RuntimeError(f"No saved Pushbutton fleet at {home}; refusing to resume a different session.")
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o077:
+        raise RuntimeError(f"Fleet home must be owned by this user and private (0700): {home}")
+    lock = stack.enter_context((home / ".fleet.lock").open("a"))
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise RuntimeError(f"Another fleet is using session state {home}.") from exc
+    marker = home / ".pushbutton-fleet"
+    if not marker.is_file():
+        if any(p.name != ".fleet.lock" for p in home.iterdir()):
+            raise RuntimeError(f"Refusing to use an unrelated nonempty directory: {home}")
+        marker.write_text("Pushbutton Hermes fleet state v1\n")
+    print(f"Persistent Hermes state: {home}", flush=True)
+    return home
+
+
+def write_fleet_config(home, config):
+    """Preserve unrelated settings and existing deny rules on a resumed fleet."""
+    path = home / "config.yaml"
+    if path.exists():
+        original = path.read_text()
+        try:
+            old = json.loads(original)
+        except ValueError as exc:
+            raise RuntimeError(f"Existing fleet config is not JSON: {path}. "
+                               "Preserved unchanged; use a fresh --fleet-home or convert it to JSON before resuming.") from exc
+        if not isinstance(old, dict):
+            raise RuntimeError(f"Invalid fleet config: {path}")
+        def merge(previous, current):
+            result = dict(previous)
+            for key, value in current.items():
+                if isinstance(value, dict) and isinstance(previous.get(key), dict):
+                    result[key] = merge(previous[key], value)
+                else:
+                    result[key] = value
+            return result
+        previous_deny = old.get("approvals", {}).get("deny", []) if isinstance(old.get("approvals"), dict) else []
+        if not isinstance(previous_deny, list) or not all(isinstance(x, str) for x in previous_deny):
+            raise RuntimeError(f"Invalid saved approval deny rules: {path}")
+        config = merge(old, config)
+        if previous_deny:
+            config["approvals"]["deny"] = list(dict.fromkeys(previous_deny + config["approvals"].get("deny", [])))
+        if json.loads(original) == config:
+            return
+        backup = home / ("config.before-resume-" + uuid.uuid4().hex + ".json")
+        backup.write_text(original)
+    fd, tmp = tempfile.mkstemp(prefix=".config-", dir=home)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(config, f, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def run(args, stack):
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("A working NVIDIA driver and nvidia-smi are required before starting the fleet.")
@@ -491,7 +567,7 @@ def run(args, stack):
         ollama = ensure_legacy_ollama(arches, no_update=args.ollama_no_update)
     else:
         ollama = ensure_ollama(no_update=args.ollama_no_update)
-    home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pushbutton-hermes-")))
+    home = fleet_session_home(args, stack)
     urls = []
     served_models = []
     for i, gpu in enumerate(devices[:count]):
@@ -530,7 +606,7 @@ def run(args, stack):
     deny = list(PROCESS_DENY if protect_processes else []) + list(getattr(args, "approval_deny", []))
     if deny:
         config["approvals"]["deny"] = list(dict.fromkeys(deny))
-    (home / "config.yaml").write_text(json.dumps(config, indent=2))
+    write_fleet_config(home, config)
     env = dict(os.environ, HERMES_HOME=str(home), OPENAI_API_KEY="pushbutton-local",
                OPENAI_BASE_URL=coder_url,
                PUSHBUTTON_HERMES_OWNER_HOME=str(hermes_owner),
@@ -544,7 +620,7 @@ def run(args, stack):
         return run_suite(args, router.server_port, urls, served_models, approval_url,
                          approval_model, hermes, env, logdir, count)
     print(f"{len(urls)} coding GPU(s) at {coder_url}; approvals at {approval_url}. "
-          f"Temporary Hermes state: {home}", flush=True)
+          f"Saved Hermes state: {home}", flush=True)
     # The curl | bash installer owns stdin until EOF. Reattach the interactive
     # agent to its controlling terminal rather than passing a consumed pipe.
     tty = None
@@ -553,9 +629,15 @@ def run(args, stack):
             tty = stack.enter_context(open("/dev/tty", "rb", buffering=0))
         except OSError:
             pass  # noninteractive automation/tests keep their inherited stdin
-    cli = subprocess.Popen([hermes] + (["--tui"] if args.tui else []), env=env, stdin=tty)
+    launch = [hermes] + (["--tui"] if args.tui else [])
+    if getattr(args, "resume", None):
+        launch += ["--resume", args.resume]
+    cli = subprocess.Popen(launch, env=env, stdin=tty)
     stack.callback(stop, cli)
-    return cli.wait()
+    try:
+        return cli.wait()
+    finally:
+        print(f"Session history and scratch files retained: {home}", flush=True)
 
 
 def main():
@@ -578,11 +660,17 @@ def main():
     parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get(
         "CLAUDE_LOCAL_STATE", "~/.local/share/pushbutton/claude-local")) / "hermes-fleet-logs")
     parser.add_argument("--tui", action="store_true")
+    parser.add_argument("--fleet-home", type=Path, help="private persistent fleet directory; defaults to a new saved session")
+    parser.add_argument("--resume", metavar="ID", help="resume a saved Hermes conversation (or latest); requires --fleet-home")
     parser.add_argument("--self-test", action="store_true", help="run automated tests instead of an interactive session; then tear down")
     parser.add_argument("--test-context", type=int, help="actual near-capacity prompt to test; default: configured coding context")
     parser.add_argument("--ollama-no-update", action="store_true",
                         help="reuse a working installed Ollama without checking releases (install if absent)")
     args = parser.parse_args()
+    if args.resume and not args.fleet_home:
+        parser.error("--resume requires --fleet-home")
+    if args.self_test and (args.resume or args.fleet_home):
+        parser.error("--self-test uses disposable state; cannot specify --resume or --fleet-home")
     if args.context != "auto":
         try:
             args.context = int(args.context)

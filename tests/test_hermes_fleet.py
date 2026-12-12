@@ -264,7 +264,7 @@ class FleetTest(unittest.TestCase):
                  patch.object(fleet, "start_worker", return_value=("http://127.0.0.1:32000", "tiny")) as worker, \
                  patch.object(fleet, "ThreadingHTTPServer") as server, \
                  patch.object(fleet.subprocess, "Popen", side_effect=fake_popen), \
-                 patch.dict(os.environ, {"OLLAMA_MODELS": str(root)}), ExitStack() as stack:
+                 patch.dict(os.environ, {"OLLAMA_MODELS": str(root), "PUSHBUTTON_FLEET_STATE_DIR": str(root / "state")}), ExitStack() as stack:
                 server.return_value.server_port = 32001
                 self.assertEqual(fleet.run(args, stack), 0)
                 self.assertEqual(worker.call_args.args[-1], 2)
@@ -284,6 +284,37 @@ class FleetTest(unittest.TestCase):
                 returncode=0, stdout='{"verdict":"allow"}')):
             with self.assertRaisesRegex(RuntimeError, "did not confirm"):
                 fleet.verify_process_guard("hermes", {})
+
+    def test_fleet_session_storage_and_lock(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ,
+                {"PUSHBUTTON_FLEET_STATE_DIR": temp}):
+            with ExitStack() as stack:
+                saved = fleet.fleet_session_home(SimpleNamespace(), stack)
+                (saved / "scratch.txt").write_text("keep")
+                with ExitStack() as other, self.assertRaisesRegex(RuntimeError, "Another fleet"):
+                    fleet.fleet_session_home(SimpleNamespace(fleet_home=saved, resume="latest"), other)
+            self.assertEqual((saved / "scratch.txt").read_text(), "keep")
+            with ExitStack() as stack:
+                self.assertEqual(fleet.fleet_session_home(
+                    SimpleNamespace(fleet_home=saved, resume="latest"), stack), saved)
+            with ExitStack() as stack:
+                ephemeral = fleet.fleet_session_home(SimpleNamespace(self_test=True), stack)
+                self.assertTrue(ephemeral.exists())
+            self.assertFalse(ephemeral.exists())
+
+    def test_resume_config_preserves_other_settings_and_denials(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            fleet.write_fleet_config(home, {"approvals":{"mode":"smart","deny":["keep"]},
+                "model":{"base_url":"old","custom_setting":True}})
+            fleet.write_fleet_config(home, {"approvals":{"mode":"smart","deny":["new"]},
+                "model":{"base_url":"new"}})
+            config = json.loads((home / "config.yaml").read_text())
+            self.assertEqual(config["approvals"]["deny"], ["keep","new"])
+            self.assertTrue(config["model"]["custom_setting"])
+            self.assertEqual(config["model"]["base_url"],"new")
+            self.assertEqual(len(list(home.glob("config.before-resume-*.json"))),1)
 
     def test_sixteen_gpu_session(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -337,11 +368,13 @@ assert models[0]["context_length"] == 65536
 workers = {query(config["delegation"]["base_url"]) for _ in range(15)}
 assert workers == {"GPU-" + str(i) for i in range(15)}
 assert query(config["auxiliary"]["approval"]["base_url"]) == "GPU-15"
+(home / "scratch-proof.txt").write_text("saved")
 Path(os.environ["REPORT"]).write_text(str(home))
 """)
             env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
                        REPORT=str(root / "report"), OLLAMA_MODELS=str(root / "models"),
-                       OLLAMA_FLEET_INSTALL_DIR=str(root / "ollama-install"))
+                       OLLAMA_FLEET_INSTALL_DIR=str(root / "ollama-install"),
+                       PUSHBUTTON_FLEET_STATE_DIR=str(root / "state"))
             env.pop("CUDA_VISIBLE_DEVICES", None)
             # Find a contiguous free range for 16 workers and their router.
             for base in range(32000, 60000, 17):
@@ -361,9 +394,13 @@ Path(os.environ["REPORT"]).write_text(str(home))
                 self.fail("No free port range")
             command = [ROOT / "hermes-local", "--ollama-fleet", "qwen3.8:27b", "--port-base",
                        str(base), "--log-dir", str(root / "logs"), "--ollama-no-update"]
-            for _ in range(2):
-                subprocess.run(command, env=env, check=True, timeout=60)
-            self.assertFalse(Path((root / "report").read_text()).exists())
+            subprocess.run(command, env=env, check=True, timeout=60)
+            saved = Path((root / "report").read_text())
+            self.assertEqual((saved / "scratch-proof.txt").read_text(), "saved")
+            subprocess.run(command + ["--fleet-home", str(saved), "--resume", "latest"],
+                           env=env, check=True, timeout=60)
+            self.assertEqual(Path((root / "report").read_text()), saved)
+            self.assertTrue((saved / "scratch-proof.txt").exists())
             for port in range(base, base + 17):
                 with socket.socket() as sock:
                     self.assertNotEqual(sock.connect_ex(("127.0.0.1", port)), 0)
