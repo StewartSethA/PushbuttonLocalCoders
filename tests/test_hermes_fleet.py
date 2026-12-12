@@ -91,7 +91,7 @@ class FleetTest(unittest.TestCase):
                 path.write_text("#!/usr/bin/env python3\n" + script)
                 path.chmod(0o755)
 
-            executable("nvidia-smi", "for i in range(16): print('GPU-' + str(i))")
+            executable("nvidia-smi", "import sys\nfor i in range(16): print('GPU-' + str(i) + (', 570.1, 7.0' if 'driver_version' in ' '.join(sys.argv) else ''))")
             executable("ollama", """
 import json, os, sys
 if "--version" in sys.argv:

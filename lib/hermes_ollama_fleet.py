@@ -17,6 +17,7 @@ from urllib.request import urlopen, Request
 
 from coder_local_lb import Handler, Pool, ThreadingHTTPServer
 from ollama_user_install import ensure_ollama, writable_directory
+from ollama_legacy_cuda import legacy_gpu_arches, ensure_legacy_ollama
 
 
 # Prefer the published 40 GB Q8_0 Engram build over the 57 GB BF16 build.
@@ -209,7 +210,12 @@ def run(args, stack):
     print(f"Permissions OK: UID {os.geteuid()}, {count} visible NVIDIA GPUs; "
           f"writable models={models}, logs={logdir}.", flush=True)
     hermes = ensure_hermes()
-    ollama = ensure_ollama(no_update=args.ollama_no_update)
+    arches = legacy_gpu_arches(devices[:count])
+    if arches:
+        print("Pre-550 NVIDIA driver detected; selecting a private CUDA-compatible source build.", flush=True)
+        ollama = ensure_legacy_ollama(arches, no_update=args.ollama_no_update)
+    else:
+        ollama = ensure_ollama(no_update=args.ollama_no_update)
     home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pushbutton-hermes-")))
     urls = []
     for i, gpu in enumerate(devices[:count]):

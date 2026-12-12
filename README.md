@@ -95,7 +95,13 @@ provisioning and selects a working Ollama binary. Updates are installed under
 without sudo, systemd changes, or replacing shared binaries. A failed online
 version check reuses a working installed version; `--ollama-no-update` skips
 checking when a working binary exists. The general Linux quick installer uses the same rootless Ollama provisioner
-and starts a user-owned daemon if no configured endpoint is running. The NVIDIA driver must already be
+and starts a user-owned daemon if no configured endpoint is running. For NVIDIA drivers below 550, fleet mode selects a private source build using
+an existing CUDA 12.0–12.3 toolkit, downloads a verified user-local Go toolchain
+if needed, and caches the resulting build separately by CUDA version and GPU
+architecture. It never changes the kernel driver or disables compatibility
+checks. Set `OLLAMA_LOCAL_CUDA_ROOT` to select a toolkit and
+`OLLAMA_BUILD_JOBS` to set build parallelism (default 8).
+The NVIDIA driver must already be
 accessible to the current user. A missing decompressor may require Python pip
 to install a private zstandard dependency.
 
