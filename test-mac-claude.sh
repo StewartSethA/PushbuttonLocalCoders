@@ -59,6 +59,13 @@ echo "PASS  Native Anthropic API concurrency."
 report="$HOME/.local/state/pushbutton/mac-claude-tests"
 mkdir -p "$report"
 python3 "$tmp/claude-probe.py" "$model" "$report"
-echo "Resuming your existing Claude conversation in Auto mode."
-# Resume using the original native Ollama launcher and its original session directory.
-ollama launch claude --model "$model" --yes -- --resume --permission-mode auto </dev/tty >/dev/tty 2>/dev/tty
+# Bun's interactive event loop needs the original terminal descriptors.
+# Reopening /dev/tty after curl | bash can fail with kqueue EINVAL.
+if [[ -t 0 && -t 1 && -t 2 ]]; then
+  echo "Resuming your existing Claude conversation in Auto mode."
+  ollama launch claude --model "$model" --yes -- --resume --permission-mode auto
+else
+  echo "Tests complete. Interactive resume requires original terminal stdin/stdout/stderr."
+  echo "Run directly from your terminal (no Ollama restart necessary):"
+  echo 'CLAUDE_CODE_AUTO_MODE_SERVER=0 CLAUDE_CODE_AUTO_MODE_MODEL=qwen4 CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY=1 ollama launch claude --model qwen4 --yes -- --resume --permission-mode auto'
+fi
