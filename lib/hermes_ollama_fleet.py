@@ -409,6 +409,27 @@ def ensure_hermes():
     return executable
 
 
+# Additional operator-selected guardrails. These are intentionally conservative
+# globs, not a shell parser or a substitute for OS sandboxing.
+PROCESS_DENY = ["*pkill *", "*killall *", "*pkill", "*killall"]
+
+
+def verify_process_guard(hermes, env):
+    """Ask the installed Hermes dry-run evaluator; never execute either command."""
+    for command in ("pkill pushbutton-probe-no-such-process", "killall pushbutton-probe-no-such-process"):
+        result = subprocess.run([hermes, "approvals", "test", "--json", "--", command],
+                                env=env, capture_output=True, text=True, timeout=30)
+        try:
+            verdict = json.loads(result.stdout).get("verdict")
+        except (ValueError, AttributeError):
+            verdict = None
+        if result.returncode != 3 or verdict not in ("user-deny", "hardline-deny"):
+            raise RuntimeError("Installed Hermes did not confirm the requested process guard "
+                               f"({command}: exit {result.returncode}, verdict {verdict}). "
+                               "Update Hermes or omit --protect-processes explicitly.")
+    print("Process guard verified by Hermes dry-run evaluator; no commands executed.", flush=True)
+
+
 def run(args, stack):
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("A working NVIDIA driver and nvidia-smi are required before starting the fleet.")
@@ -500,9 +521,15 @@ def run(args, stack):
                                    "base_url": approval_url + "/v1"}},
         "checkpoints": {"enabled": False},
     }
+    protect_processes = getattr(args, "protect_processes", False)
+    deny = list(PROCESS_DENY if protect_processes else []) + list(getattr(args, "approval_deny", []))
+    if deny:
+        config["approvals"]["deny"] = list(dict.fromkeys(deny))
     (home / "config.yaml").write_text(json.dumps(config, indent=2))
     env = dict(os.environ, HERMES_HOME=str(home), OPENAI_API_KEY="pushbutton-local",
                OPENAI_BASE_URL=coder_url)
+    if protect_processes:
+        verify_process_guard(hermes, env)
     print(f"{len(urls)} coding GPU(s) at {coder_url}; approvals at {approval_url}. "
           f"Temporary Hermes state: {home}", flush=True)
     # The curl | bash installer owns stdin until EOF. Reattach the interactive
@@ -523,6 +550,8 @@ def main():
     parser.add_argument("model", nargs="?", default="qwen4", help="model tag (default: qwen4, resolves to Unsloth UD-IQ3_S + Q8_0 Engram)")
     parser.add_argument("--gpus", type=int, help="total GPU count (1 shares two slots; 2–16 reserve a reviewer GPU)")
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
+    parser.add_argument("--protect-processes", action="store_true", help="deny pkill/killall patterns; verify the installed Hermes guard without executing commands")
+    parser.add_argument("--approval-deny", action="append", default=[], metavar="GLOB", help="additional Hermes approvals.deny glob; repeatable")
     parser.add_argument("--approval-context", type=int, help="dedicated reviewer context per slot (default: coding context)")
     parser.add_argument("--approval-slots", type=int, choices=(1, 2), help="dedicated reviewer concurrency (default: 1)")
     parser.add_argument("--batch", type=int, choices=(256, 512, 1024, 2048), help="experimental Qwen4 prefill batch/ubatch; creates a local tuning alias")

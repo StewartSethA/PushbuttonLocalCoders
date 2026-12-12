@@ -272,6 +272,19 @@ class FleetTest(unittest.TestCase):
                 self.assertEqual(captured["model"]["base_url"], "http://127.0.0.1:32001/v1")
                 self.assertEqual(captured["approvals"]["mode"], "smart")
 
+    def test_process_guard_uses_only_dry_run_and_fails_closed(self):
+        from types import SimpleNamespace
+        with patch.object(fleet.subprocess, "run", return_value=SimpleNamespace(
+                returncode=3, stdout='{"verdict":"user-deny"}')) as run:
+            fleet.verify_process_guard("hermes", {})
+            self.assertEqual(run.call_count, 2)
+            for call in run.call_args_list:
+                self.assertEqual(call.args[0][1:5], ["approvals", "test", "--json", "--"])
+        with patch.object(fleet.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout='{"verdict":"allow"}')):
+            with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                fleet.verify_process_guard("hermes", {})
+
     def test_sixteen_gpu_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
