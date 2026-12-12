@@ -31,11 +31,12 @@ from ollama_parallel_probe import verify_overlap
 # The smaller ISTA 3.25-bpw IQ3_XXS + Q8_0 combination is a separate split
 # GGUF, not a verified Ollama registry tag. Keep explicit tags untouched.
 QWEN4_FLEET_DEFAULT = "fabricaai/qwen4-unsloth:ud-iq3_s-q8"
+QWEN4_VISION_MODEL = "fabricaai/qwen4-quasar:q3_k_xl"
 
 
 def resolve_fleet_model(model):
     # A fully qualified tag, including qwen4:latest, is always an explicit choice.
-    return QWEN4_FLEET_DEFAULT if model.lower() == "qwen4" else model
+    return {"qwen4": QWEN4_FLEET_DEFAULT, "qwen4-vision": QWEN4_VISION_MODEL}.get(model.lower(), model)
 
 
 def is_qwen4(model):
@@ -183,7 +184,8 @@ def thread_budget(count):
     return max(1, min(8, n // count))
 
 
-def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, mtp=0):
+def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, mtp=0,
+                         approval_context=None, approval_slots=1):
     """Check available, not nominal, VRAM before starting any model workers.
 
     The default threshold is a conservative estimate for the known Qwen4
@@ -208,15 +210,29 @@ def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, 
           f"{min(memory[gpu][1] for gpu in devices)}–"
           f"{max(memory[gpu][1] for gpu in devices)} MiB.", flush=True)
     shared = len(devices) == 1
+    def threshold_for(i, candidate):
+        reviewer = not shared and i == len(devices) - 1
+        tag = approval_model if reviewer else model
+        if minimum is not None:
+            return minimum
+        if tag != QWEN4_FLEET_DEFAULT:
+            return None
+        ctx = (approval_context or candidate) if reviewer else candidate
+        slots = approval_slots if reviewer else (2 if shared else 1)
+        return estimated_qwen4_vram(ctx, 0 if reviewer else mtp, slots)
+
     if context == "auto":
-        context = auto_context(min(memory[gpu][1] for gpu in devices), mtp, 2 if shared else 1) if model == QWEN4_FLEET_DEFAULT else 65536
-        print(f"Automatic common context: {context} tokens (estimated fit; inference will validate).", flush=True)
+        context = 65536
+        if model == QWEN4_FLEET_DEFAULT:
+            for candidate in (524288, 262144, 131072, 65536):
+                if all(memory[gpu][1] >= (threshold_for(i, candidate) or 0)
+                       for i, gpu in enumerate(devices)):
+                    context = candidate
+                    break
+        print(f"Automatic coding context: {context} tokens (estimated fit; inference will validate).", flush=True)
     blocked = []
     for i, gpu in enumerate(devices):
-        tag = approval_model if i == len(devices) - 1 else model
-        threshold = minimum
-        if threshold is None and tag == QWEN4_FLEET_DEFAULT:
-            threshold = estimated_qwen4_vram(context, mtp if shared or i != len(devices) - 1 else 0, 2 if shared else 1)
+        threshold = threshold_for(i, context)
         total, free = memory[gpu]
         if threshold is not None and free < threshold:
             blocked.append(f"{gpu}: {free}/{total} MiB free (need ~{threshold})")
@@ -231,32 +247,38 @@ def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, 
     return context
 
 
-def prepare_mtp_model(url, model, tags, depth):
-    """Use an immutable derived manifest, preserving the base GGUF and template."""
-    if not depth:
+def prepare_mtp_model(url, model, tags, depth, batch=None):
+    """Use a derived manifest with the same base GGUF and model configuration."""
+    if not depth and batch is None:
         return model
-    info = api(url, "/api/show", {"model": model}, timeout=60)
-    meta = info.get("model_info", {})
-    arch = meta.get("general.architecture", "")
-    heads = meta.get(f"{arch}.nextn_predict_layers", 0)
-    if not isinstance(heads, (int, float)) or heads <= 0:
-        raise RuntimeError(f"{model} does not advertise an embedded MTP head; use --mtp 0.")
+    if depth:
+        info = api(url, "/api/show", {"model": model}, timeout=60)
+        meta = info.get("model_info", {})
+        arch = meta.get("general.architecture", "")
+        heads = meta.get(f"{arch}.nextn_predict_layers", 0)
+        if not isinstance(heads, (int, float)) or heads <= 0:
+            raise RuntimeError(f"{model} does not advertise an embedded MTP head; use --mtp 0.")
     entry = next((m for m in tags if m.get("name") in (model, model + ":latest")), None)
     digest = (entry or {}).get("digest")
     if not digest:
         raise RuntimeError("Cannot identify base model digest for MTP alias.")
-    key = hashlib.sha256(f"{model}:{digest}:{depth}".encode()).hexdigest()[:20]
-    alias = f"pushbutton/qwen4-fleet:mtp{depth}-{key}"
+    suffix = f":{batch}" if batch is not None else ""
+    key = hashlib.sha256(f"{model}:{digest}:{depth}{suffix}".encode()).hexdigest()[:20]
+    label = f"mtp{depth}" + (f"-b{batch}" if batch is not None else "")
+    alias = f"pushbutton/qwen4-fleet:{label}-{key}"
     if not any(m.get("name") == alias for m in tags):
+        parameters = {"draft_num_predict": depth}
+        if batch is not None:
+            parameters["num_batch"] = batch
         result = api(url, "/api/create", {"model": alias, "from": model,
-                     "parameters": {"draft_num_predict": depth}, "stream": False}, timeout=300)
+                     "parameters": parameters, "stream": False}, timeout=300)
         if result.get("status") != "success" or result.get("error"):
-            raise RuntimeError(f"Could not create local MTP alias: {result}")
-        print(f"Created local MTP{depth} alias {alias}; reusing model blobs.", flush=True)
+            raise RuntimeError(f"Could not create local tuning alias: {result}")
+        print(f"Created local {label} alias {alias}; reusing model blobs.", flush=True)
     return alias
 
 
-def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mtp=0, slots=1):
+def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mtp=0, slots=1, batch=None):
     url = f"http://127.0.0.1:{port}"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, OLLAMA_HOST=url,
                OLLAMA_VULKAN="0", GGML_VK_VISIBLE_DEVICES="-1", OLLAMA_SCHED_SPREAD="false",
@@ -298,7 +320,12 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mt
     if model not in names and model + ":latest" not in names:
         subprocess.run([ollama, "pull", model], env=env, check=True)
         tags = api(url, "/api/tags")["models"]
-    model = prepare_mtp_model(url, model, tags, mtp)
+    require_vision = model == QWEN4_VISION_MODEL
+    model = prepare_mtp_model(url, model, tags, mtp, batch)
+    if require_vision:
+        info = api(url, "/api/show", {"model": model}, timeout=60)
+        if "vision" not in info.get("capabilities", []):
+            raise RuntimeError(f"{model} did not advertise vision; refusing to launch a text-only substitute.")
     # A load-only request does not necessarily construct the inference graph.
     # Decode a token to catch scheduler assertions before opening the agent.
     try:
@@ -333,8 +360,13 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mt
         if not re.search(r"--spec-type[ =]+draft-mtp", fresh) or not re.search(r"--spec-draft-n-max[ =]+" + str(mtp) + r"\b", fresh):
             raise RuntimeError(f"MTP{mtp} was requested but runner command did not confirm it; see {logpath}. Use --mtp 0 to revert.")
         print(f"MTP{mtp} launch flags verified on {gpu}; actual acceptance requires benchmarking.", flush=True)
+    if batch is not None:
+        fresh = current_runner_log(logpath, log_start)
+        if not re.search(r"(?:^|\s)-b\s+" + str(batch) + r"\b", fresh) or not re.search(r"(?:^|\s)-ub\s+" + str(batch) + r"\b", fresh):
+            raise RuntimeError(f"Requested batch {batch} was not confirmed by runner flags. See {logpath}.")
+        print(f"Prefill batch {batch} verified on {gpu}.", flush=True)
     if slots > 1:
-        verify_overlap(url, model)
+        verify_overlap(url, model, context=context)
     return url, model
 
 
@@ -399,14 +431,20 @@ def run(args, stack):
     if not 1 <= count <= min(16, len(devices)) or len(set(devices[:count])) != count:
         raise RuntimeError("Select 1–16 distinct available GPUs.")
     shared = count == 1
+    approval_context = getattr(args, "approval_context", None)
+    requested_approval_slots = getattr(args, "approval_slots", None)
+    approval_slots = requested_approval_slots or 1
+    batch = getattr(args, "batch", None)
     if shared and args.approval_model != args.model:
         raise RuntimeError("Single-GPU shared approvals require the same model as coding.")
+    if shared and (approval_context is not None or requested_approval_slots not in (None, 2)):
+        raise RuntimeError("Single-GPU approvals share coding context and use exactly two slots.")
     if shared:
         print("Single GPU: two inference slots; coding router admits one request at a time, leaving capacity for smart approvals.", flush=True)
     if not 1 <= args.port_base <= 65535 - count:
         raise RuntimeError("Invalid port range or context length.")
     args.context = gpu_memory_preflight(devices[:count], args.model, args.approval_model,
-                         args.context, args.min_free_vram_mib, args.mtp)
+                         args.context, args.min_free_vram_mib, args.mtp, approval_context, approval_slots)
     threads = args.threads or thread_budget(count)
     print(f"CPU threads per runner: {threads}; MTP draft depth: {args.mtp} (coding workers only).", flush=True)
     # Keep per-user reservations until after all workers and router exit.
@@ -431,9 +469,13 @@ def run(args, stack):
     urls = []
     served_models = []
     for i, gpu in enumerate(devices[:count]):
-        model = args.approval_model if i == count - 1 else args.model
-        url, served = start_worker(stack, gpu, args.port_base + i, model, args.context, logdir, ollama,
-                                   threads, args.mtp if shared or i != count - 1 else 0, 2 if shared else 1)
+        reviewer = not shared and i == count - 1
+        model = args.approval_model if reviewer else args.model
+        context = (approval_context or args.context) if reviewer else args.context
+        tuning = {"batch": batch} if batch is not None and not reviewer else {}
+        url, served = start_worker(stack, gpu, args.port_base + i, model, context, logdir, ollama,
+                                   threads, 0 if reviewer else args.mtp,
+                                   approval_slots if reviewer else (2 if shared else 1), **tuning)
         urls.append(url)
         served_models.append(served)
     approval_url = urls[0] if shared else urls.pop()
@@ -481,6 +523,9 @@ def main():
     parser.add_argument("model", nargs="?", default="qwen4", help="model tag (default: qwen4, resolves to Unsloth UD-IQ3_S + Q8_0 Engram)")
     parser.add_argument("--gpus", type=int, help="total GPU count (1 shares two slots; 2–16 reserve a reviewer GPU)")
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
+    parser.add_argument("--approval-context", type=int, help="dedicated reviewer context per slot (default: coding context)")
+    parser.add_argument("--approval-slots", type=int, choices=(1, 2), help="dedicated reviewer concurrency (default: 1)")
+    parser.add_argument("--batch", type=int, choices=(256, 512, 1024, 2048), help="experimental Qwen4 prefill batch/ubatch; creates a local tuning alias")
     parser.add_argument("--context", default="auto", help="tokens or auto (Qwen4 up to 512K; other models 64K)")
     parser.add_argument("--mtp", type=int, default=0, choices=range(0, 7), metavar="0-6",
                         help="embedded MTP draft depth for coding GPUs; 0 preserves baseline")
@@ -501,6 +546,8 @@ def main():
             parser.error("--context must be auto or an integer")
         if args.context < 64000:
             parser.error("Hermes requires --context of at least 64000 tokens")
+    if args.approval_context is not None and args.approval_context < 64000:
+        parser.error("--approval-context must be at least 64000")
     if args.threads is not None and args.threads < 1:
         parser.error("--threads must be positive")
     if args.min_free_vram_mib is not None and args.min_free_vram_mib < 0:
@@ -508,10 +555,13 @@ def main():
     requested = args.model
     args.model = resolve_fleet_model(args.model)
     args.approval_model = resolve_fleet_model(args.approval_model or args.model)
-    if args.mtp and not is_qwen4(args.model):
-        parser.error("--mtp currently supports Qwen4 fleet models only")
+    if (args.mtp or args.batch is not None) and not is_qwen4(args.model):
+        parser.error("--mtp and --batch currently support Qwen4 fleet models only")
     if requested != args.model:
-        print(f"Qwen4 fleet default: {args.model} (Unsloth UD-IQ3_S, Q8_0 Engram, approximately 40 GB shared download).", flush=True)
+        description = ("Unsloth UD-IQ3_S, Q8_0 Engram, approximately 40 GB shared download"
+                       if args.model == QWEN4_FLEET_DEFAULT else
+                       "QUASAR Q3_K_XL, vision projector, approximately 31 GB separate model download")
+        print(f"Qwen4 fleet selection: {args.model} ({description}).", flush=True)
     def interrupted(signum, frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)

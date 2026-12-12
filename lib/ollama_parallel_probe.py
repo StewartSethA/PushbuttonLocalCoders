@@ -62,7 +62,17 @@ def overlap_seconds(a, b):
     return min(a[1], b[1]) - max(a[0], b[0])
 
 
-def verify_overlap(endpoint, model, anthropic=False, timeout=300):
+def verify_context(endpoint, model, context, timeout=10):
+    with urlopen(endpoint.rstrip("/") + "/api/ps", timeout=timeout) as response:
+        loaded = json.load(response).get("models", [])
+    row = next((m for m in loaded if m.get("name") in (model, model + ":latest")), {})
+    actual = row.get("context_length")
+    if not isinstance(actual, int) or actual < context:
+        raise RuntimeError(f"Loaded model {model} reports context_length={actual}; requested {context}.")
+    print(f"Context verified: {actual} tokens per request reported by Ollama.", flush=True)
+
+
+def verify_overlap(endpoint, model, anthropic=False, timeout=300, context=None):
     barrier = threading.Barrier(2)
     with ThreadPoolExecutor(max_workers=2) as executor:
         jobs = [executor.submit(stream, endpoint, model, label, barrier, anthropic, timeout)
@@ -72,6 +82,8 @@ def verify_overlap(endpoint, model, anthropic=False, timeout=300):
     if overlap <= 0:
         raise RuntimeError("Two requests completed but their generated token streams did not overlap. "
                            "The runtime may be serializing them; reduce context or use a backend supporting parallel slots.")
+    if context is not None:
+        verify_context(endpoint, model, context)
     print(f"Parallel inference verified: two token streams overlapped by {overlap:.2f}s.", flush=True)
     return overlap
 
@@ -82,9 +94,10 @@ def main():
     p.add_argument("model")
     p.add_argument("--anthropic", action="store_true")
     p.add_argument("--timeout", type=int, default=300)
+    p.add_argument("--context", type=int, help="minimum per-request context reported after streaming")
     a = p.parse_args()
     try:
-        verify_overlap(a.endpoint, a.model, a.anthropic, a.timeout)
+        verify_overlap(a.endpoint, a.model, a.anthropic, a.timeout, a.context)
     except (OSError, ValueError, RuntimeError) as exc:
         p.exit(1, f"Parallel inference probe failed: {exc}\n")
 

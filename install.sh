@@ -336,11 +336,11 @@ mode_quick() {
     fi
     setup_ollama "${requested_models[@]}" || return 1
     if [[ "${OLLAMA_PRIVATE_GPU_DAEMON:-0}" == 1 && "$OLLAMA_NUM_PARALLEL" -ge 2 ]]; then
-        python3 "$LIB_DIR/ollama_parallel_probe.py" "$(ollama_api_base)" "$SELECTED_MODEL" --anthropic || return 1
+        python3 "$LIB_DIR/ollama_parallel_probe.py" "$(ollama_api_base)" "$SELECTED_MODEL" --anthropic --context "$OLLAMA_CONTEXT_LENGTH" || return 1
     elif is_remote_ollama; then
         tui_warn "Remote Ollama capacity is controlled by its operator; checking parallel inference."
         if [[ "$OLLAMA_NUM_PARALLEL" -ge 2 ]]; then
-            python3 "$LIB_DIR/ollama_parallel_probe.py" "$(ollama_api_base)" "$SELECTED_MODEL" --anthropic || return 1
+            python3 "$LIB_DIR/ollama_parallel_probe.py" "$(ollama_api_base)" "$SELECTED_MODEL" --anthropic --context "$OLLAMA_CONTEXT_LENGTH" || return 1
         fi
     fi
 

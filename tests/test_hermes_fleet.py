@@ -22,6 +22,7 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(fleet.resolve_fleet_model("qwen4"), "fabricaai/qwen4-unsloth:ud-iq3_s-q8")
         self.assertEqual(fleet.resolve_fleet_model("fabricaai/qwen4-gsq:iq3_s-bf16"), "fabricaai/qwen4-gsq:iq3_s-bf16")
         self.assertEqual(fleet.resolve_fleet_model("qwen4:latest"), "qwen4:latest")
+        self.assertEqual(fleet.resolve_fleet_model("qwen4-vision"), fleet.QWEN4_VISION_MODEL)
         self.assertEqual(fleet.resolve_fleet_model("qwen3.8:27b"), "qwen3.8:27b")
 
     def test_qwen4_full_layers_with_host_engram(self):
@@ -131,6 +132,24 @@ class FleetTest(unittest.TestCase):
         with patch.object(fleet, "api", return_value={"model_info": {}}):
             with self.assertRaisesRegex(RuntimeError, "embedded MTP head"):
                 fleet.prepare_mtp_model("url", model, tags, 3)
+
+    def test_dedicated_classifier_uses_independent_context_and_slots(self):
+        with patch.object(fleet.subprocess, "check_output",
+                          return_value="GPU-a, 32501, 30000\nGPU-b, 32501, 21000\n"):
+            self.assertEqual(fleet.gpu_memory_preflight(["GPU-a", "GPU-b"],
+                fleet.QWEN4_FLEET_DEFAULT, fleet.QWEN4_FLEET_DEFAULT,
+                "auto", None, 3, 65536, 2), 524288)
+            with self.assertRaisesRegex(RuntimeError, "Insufficient"):
+                fleet.gpu_memory_preflight(["GPU-a", "GPU-b"],
+                    fleet.QWEN4_FLEET_DEFAULT, fleet.QWEN4_FLEET_DEFAULT,
+                    524288, None, 3, None, 2)
+
+    def test_batch_alias_sets_only_requested_runtime_parameters(self):
+        model = fleet.QWEN4_FLEET_DEFAULT
+        with patch.object(fleet, "api", return_value={"status": "success"}) as api:
+            alias = fleet.prepare_mtp_model("url", model, [{"name": model, "digest": "abc"}], 0, 1024)
+            self.assertIn("mtp0-b1024", alias)
+            self.assertEqual(api.call_args.args[2]["parameters"], {"draft_num_predict": 0, "num_batch": 1024})
 
     def test_affinity_prefers_matching_idle_replica(self):
         from coder_local_lb import Pool, prompt_fingerprint

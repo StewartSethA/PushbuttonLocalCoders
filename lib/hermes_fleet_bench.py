@@ -66,15 +66,20 @@ def memory_report(ports):
               f"anon={values['Anonymous']/1048576:.2f} GiB ratio={ratio:.2f}x")
 
 
-def generate(port, model, tokens, unique):
+def generate(port, model, tokens, unique, prompt_words=0):
+    filler = " ".join(f"record-{unique}-{i}: neutral test data" for i in range(prompt_words))
     result = api(port, "/api/generate", {"model": model,
-        "prompt": f"Benchmark {unique}. Write a complete Python implementation of an LRU cache, "
+        "prompt": f"Benchmark {unique}. {filler}\nWrite a complete Python implementation of an LRU cache, "
                   "including a detailed test suite and discussion of time complexity.",
         "stream": False, "keep_alive": -1, "options": {"num_predict": tokens, "temperature": 0}})
     count, duration = result.get("eval_count", 0), result.get("eval_duration", 0)
     if not count or not duration:
         raise RuntimeError(f"Port {port}: missing valid generation metrics")
-    return count, count / (duration / 1e9)
+    prompt_count = result.get("prompt_eval_count", 0)
+    cached = result.get("prompt_eval_cached_count")
+    uncached = prompt_count - cached if isinstance(cached, int) else prompt_count
+    prefill_duration = result.get("prompt_eval_duration", 0)
+    return count, count / (duration / 1e9), uncached / (prefill_duration / 1e9) if prefill_duration else 0, prompt_count, cached
 
 
 def main():
@@ -82,32 +87,35 @@ def main():
     p.add_argument("--gpus", type=int, required=True, help="total fleet GPUs including classifier")
     p.add_argument("--port-base", type=int, default=19280)
     p.add_argument("--tokens", type=int, default=256)
+    p.add_argument("--prefill-records", type=int, default=0, help="unique synthetic records per prompt; compare batches with the same count")
     p.add_argument("--memory-only", action="store_true")
     args = p.parse_args()
-    if not 2 <= args.gpus <= 16 or args.tokens < 1:
-        p.error("choose 2–16 GPUs and positive token count")
+    if not 1 <= args.gpus <= 16 or args.tokens < 1 or args.prefill_records < 0:
+        p.error("choose 1–16 GPUs, positive token count and nonnegative record count")
     ports = list(range(args.port_base, args.port_base + args.gpus))
     memory_report(ports)
     if args.memory_only:
         return
     print("Run only while Hermes is idle: benchmark replaces worker prompt caches.")
-    coders = ports[:-1]
+    coders = ports if args.gpus == 1 else ports[:-1]
     models = {}
     for port in coders:
         loaded = api(port, "/api/ps").get("models", [])
         if len(loaded) != 1:
             raise RuntimeError(f"Port {port}: expected exactly one loaded model.")
         models[port] = loaded[0]["name"]
-    print("Workers | mean decode tok/s | aggregate wall tok/s | elapsed")
+    print("Workers | mean PP tok/s* | mean TG tok/s | aggregate wall TG | prompt tokens | elapsed")
     for n in sorted({k for k in (1, 2, 4, 8, len(coders)) if k <= len(coders)}):
         start = time.monotonic()
         stamp = time.time_ns()
         with ThreadPoolExecutor(max_workers=n) as pool:
             results = list(pool.map(lambda port: generate(port, models[port], args.tokens,
-                                                          f"{stamp}-{port}"), coders[:n]))
+                                                          f"{stamp}-{port}", args.prefill_records), coders[:n]))
         elapsed = time.monotonic() - start
-        print(f"{n:7d} | {sum(r[1] for r in results)/n:17.2f} | "
-              f"{sum(r[0] for r in results)/elapsed:20.2f} | {elapsed:.2f}s", flush=True)
+        print(f"{n:7d} | {sum(r[2] for r in results)/n:14.1f} | {sum(r[1] for r in results)/n:13.1f} | "
+              f"{sum(r[0] for r in results)/elapsed:17.1f} | {sum(r[3] for r in results)//n:13d} | {elapsed:.2f}s", flush=True)
+        if any(r[4] is None for r in results):
+            print("* Cached-token metric missing on some responses; PP may include cache hits.", flush=True)
     memory_report(ports)
 
 
