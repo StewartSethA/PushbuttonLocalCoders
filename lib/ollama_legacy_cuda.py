@@ -80,6 +80,22 @@ def ensure_go(root, required):
     return target / "bin/go"
 
 
+def build_failure_summary(logfile, start=0):
+    """Prioritize actual diagnostics over interleaved successful make targets."""
+    with logfile.open("r", errors="replace") as stream:
+        stream.seek(start)
+        lines = stream.read().splitlines()
+    pattern = re.compile(
+        r"fatal error|error:|undefined reference|cannot find|not found|"
+        r"no such file|killed|requires go|requires.*version|"
+        r"^#\s+\S+|^go:|Error [1-9]|CMake Error|FAILED:",
+        re.I)
+    unique = list(dict.fromkeys(line for line in lines if pattern.search(line)))
+    if len(unique) > 15:
+        unique = unique[:9] + unique[-6:]
+    return "\n".join(line[:240] for line in (unique or lines[-15:]))
+
+
 def ensure_legacy_ollama(arches, no_update=False):
     toolkit, cuda = cuda_toolkit()
     root = writable_directory(os.environ.get("OLLAMA_FLEET_INSTALL_DIR",
@@ -123,56 +139,68 @@ def ensure_legacy_ollama(arches, no_update=False):
         logfile = cache / (tag + "-build.log")
         print(f"Building Ollama {tag} with CUDA {cuda}, architectures {arch_arg}, "
               f"no sudo. Build log: {logfile}", flush=True)
-        with tempfile.TemporaryDirectory(prefix=".source-", dir=cache) as tmp:
-            work = Path(tmp)
-            src, build, prefix = work / "src", work / "build", work / "install"
-            with logfile.open("w") as log:
-                def run(cmd, env=None):
-                    log.write("\n$ " + " ".join(map(str, cmd)) + "\n")
-                    log.flush()
-                    try:
-                        subprocess.run(list(map(str, cmd)), check=True, env=env,
-                                       stdout=log, stderr=subprocess.STDOUT)
-                    except subprocess.CalledProcessError as exc:
-                        tail = "\n".join(logfile.read_text(errors="replace").splitlines()[-15:])
-                        raise RuntimeError(f"Source build failed; see {logfile}\n{tail}") from exc
+        # Preserve source, CMake state, and compiled objects on failed builds.
+        work = writable_directory(cache / ("work-" + tag))
+        src, build, prefix = work / "src", work / "build", work / "install"
+        if build.exists():
+            print(f"Resuming existing build: {build}", flush=True)
+        log_start = logfile.stat().st_size if logfile.exists() else 0
+        with logfile.open("a") as log:
+            def run(cmd, env=None):
+                log.write("\n$ " + " ".join(map(str, cmd)) + "\n")
+                log.flush()
+                try:
+                    subprocess.run(list(map(str, cmd)), check=True, env=env,
+                                   stdout=log, stderr=subprocess.STDOUT)
+                except subprocess.CalledProcessError as exc:
+                    summary = build_failure_summary(logfile, log_start)
+                    raise RuntimeError(f"Source build failed; preserved {work}; see {logfile}\n{summary}") from exc
+            if not src.exists():
                 run(["git", "clone", "--depth", "1", "--branch", tag,
                      "https://github.com/ollama/ollama.git", src])
-                match = re.search(r"^go\s+(\d+\.\d+\.\d+)\s*$", (src / "go.mod").read_text(), re.M)
-                if not match:
-                    raise RuntimeError("Cannot determine required Go toolchain from go.mod.")
-                go = ensure_go(root, match[1])
-                env = dict(os.environ, PATH=os.pathsep.join([str(go.parent), str(toolkit / "bin"), os.environ.get("PATH", "")]),
-                           CUDACXX=str(toolkit / "bin/nvcc"), CUDA_HOME=str(toolkit),
-                           GOTOOLCHAIN="local")
-                run(["cmake", "-S", src, "-B", build,
-                     "-DOLLAMA_LLAMA_BACKENDS=cuda_v12",
-                     "-DCMAKE_BUILD_TYPE=Release",
-                     f"-DCMAKE_CUDA_ARCHITECTURES={arch_arg}",
-                     f"-DCUDAToolkit_ROOT={toolkit}",
-                     f"-DGO_EXECUTABLE={go}",
-                     "-DCMAKE_CUDA_FLAGS=-Wno-deprecated-gpu-targets -t 2"], env)
-                run(["cmake", "--build", build, "--parallel", jobs], env)
-                run(["cmake", "--install", build, "--prefix", prefix], env)
-            binary = prefix / "bin/ollama"
-            backend = prefix / "lib/ollama/cuda_v12"
-            if not binary.is_file() or not (backend / "libggml-cuda.so").is_file():
-                raise RuntimeError(f"Build completed without expected CUDA runtime payload. See {logfile}.")
-            # Keep CUDA runtime lookup local to the compatible distribution.
-            # Do not copy libcuda: the kernel-matched system driver is required.
-            for name in ("libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12"):
-                dest = backend / name
-                if not dest.exists():
-                    source = next((p for p in (toolkit / "lib64" / name,
-                                              toolkit / "targets/x86_64-linux/lib" / name,
-                                              toolkit / "targets/aarch64-linux/lib" / name) if p.is_file()), None)
-                    if source:
-                        shutil.copy2(source.resolve(), dest)
-            if binary_version(binary) != version(tag):
-                raise RuntimeError(f"Source-built executable did not report {tag}; see {logfile}.")
-            final = cache / tag
-            if final.exists():
-                raise RuntimeError(f"Existing incomplete build at {final}; preserve it and choose a different OLLAMA_FLEET_INSTALL_DIR.")
-            prefix.rename(final)
+            else:
+                if not (src / ".git").exists() or not (src / "go.mod").is_file():
+                    raise RuntimeError(f"Incomplete source checkout at {src}; preserved for inspection.")
+                run(["git", "-C", src, "diff", "--exit-code", "HEAD", "--"])
+                head = subprocess.check_output(["git", "-C", str(src), "rev-parse", "HEAD"], text=True).strip()
+                expected = subprocess.check_output(["git", "-C", str(src), "rev-parse", tag + "^{commit}"], text=True).strip()
+                if head != expected:
+                    raise RuntimeError(f"Unexpected source revision at {src}; refusing to reuse it.")
+            match = re.search(r"^go\s+(\d+\.\d+\.\d+)\s*$", (src / "go.mod").read_text(), re.M)
+            if not match:
+                raise RuntimeError("Cannot determine required Go toolchain from go.mod.")
+            go = ensure_go(root, match[1])
+            env = dict(os.environ, PATH=os.pathsep.join([str(go.parent), str(toolkit / "bin"), os.environ.get("PATH", "")]),
+                       CUDACXX=str(toolkit / "bin/nvcc"), CUDA_HOME=str(toolkit),
+                       GOTOOLCHAIN="local")
+            run(["cmake", "-S", src, "-B", build,
+                 "-DOLLAMA_LLAMA_BACKENDS=cuda_v12",
+                 "-DCMAKE_BUILD_TYPE=Release",
+                 f"-DCMAKE_CUDA_ARCHITECTURES={arch_arg}",
+                 f"-DCUDAToolkit_ROOT={toolkit}",
+                 f"-DGO_EXECUTABLE={go}",
+                 "-DCMAKE_CUDA_FLAGS=-Wno-deprecated-gpu-targets -t 2"], env)
+            run(["cmake", "--build", build, "--parallel", jobs], env)
+            run(["cmake", "--install", build, "--prefix", prefix], env)
+        binary = prefix / "bin/ollama"
+        backend = prefix / "lib/ollama/cuda_v12"
+        if not binary.is_file() or not (backend / "libggml-cuda.so").is_file():
+            raise RuntimeError(f"Build completed without expected CUDA runtime payload. See {logfile}.")
+        # Keep CUDA runtime lookup local to the compatible distribution.
+        # Do not copy libcuda: the kernel-matched system driver is required.
+        for name in ("libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12"):
+            dest = backend / name
+            if not dest.exists():
+                source = next((p for p in (toolkit / "lib64" / name,
+                                          toolkit / "targets/x86_64-linux/lib" / name,
+                                          toolkit / "targets/aarch64-linux/lib" / name) if p.is_file()), None)
+                if source:
+                    shutil.copy2(source.resolve(), dest)
+        if binary_version(binary) != version(tag):
+            raise RuntimeError(f"Source-built executable did not report {tag}; see {logfile}.")
+        final = cache / tag
+        if final.exists():
+            raise RuntimeError(f"Existing incomplete build at {final}; preserve it and choose a different OLLAMA_FLEET_INSTALL_DIR.")
+        prefix.rename(final)
         print(f"Compatible build ready: {final / 'bin/ollama'}", flush=True)
         return str(final / "bin/ollama")

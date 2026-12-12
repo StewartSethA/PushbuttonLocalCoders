@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 import unittest
+import tempfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -30,3 +31,17 @@ class LegacyTests(unittest.TestCase):
              patch.object(legacy.subprocess, "check_output", return_value="Cuda compilation tools, release 12.9, V12.9.1"):
             with self.assertRaisesRegex(RuntimeError, "12.0"):
                 legacy.cuda_toolkit()
+
+    def test_parallel_build_reports_real_error_not_success_tail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "build.log"
+            log.write_text("old fatal error: stale\n")
+            start = log.stat().st_size
+            with log.open("a") as f:
+                f.write("compiler.cpp:17: fatal error: missing header\n")
+                f.write("[100%] Built target ggml-cuda\n" * 40)
+                f.write("make: *** [Makefile:136: all] Error 2\n")
+            summary = legacy.build_failure_summary(log, start)
+            self.assertIn("missing header", summary)
+            self.assertNotIn("stale", summary)
+            self.assertNotIn("Built target", summary)
