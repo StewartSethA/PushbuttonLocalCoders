@@ -180,10 +180,24 @@ Adjust concurrency without restarting the GPU fleet:
     hermes-local --ollama-fleet --fleet-home PATH --workers 0
     hermes-local --ollama-fleet --fleet-home PATH --workers 6
 
-Zero pauses new dispatch; existing workers finish normally. The native
-gateway hot-reloads these caps. The limit is at most eight and depends on
-available coding GPUs; live changes persist across restarts. Profiles and
-task history are retained. Retire named specialists by stopping new
+Zero pauses new dispatch. The native gateway hot-reloads these caps; running
+tasks retain their records and may finish using the remaining inference
+capacity. The supervisor also cold-retires excess coding replicas: remove
+them from routing, let admitted inference requests drain, then stop their
+owned Ollama process groups so GPU allocations are released. With eight
+GPUs, six research workers retain eight GPUs (six research, one manager,
+one approvals), four retain six, and zero retains two. This is a shared
+inference pool, not permanent task-to-GPU affinity. A single-GPU fleet
+keeps its combined coding/approval replica. Raising the cap restores
+retired replicas with the same context/model and inference readiness probe.
+If another process uses a retired GPU, restoration waits and retries;
+it never kills other jobs. Watch the service log and nvidia-smi for actual
+completion; --workers reports the requested target, not completed loading
+or unloading. A full service startup still validates the requested GPU
+allocation before starting; if an external job holds a previously retired
+GPU, free it or start with a smaller allocation. The cap is at most eight,
+depends on available coding GPUs, and persists across service restarts.
+Profiles and task history are retained. Retire named specialists by stopping new
 assignments and reassigning queued tasks using native Kanban, not deleting
 profiles. For a running task, use the native reclaim operation only after
 checkpointing; it may interrupt current work.

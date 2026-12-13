@@ -739,6 +739,15 @@ def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
                          "Inspect existing job state before restarting or retrying work. "
                          "On task completion generate evidence-driven follow-up cards as appropriate. "
                          "Use fresh workers rather than indefinitely extending one conversation.\n")
+    elastic_marker = "<!-- pushbutton-elastic-research -->"
+    if elastic_marker not in current:
+        with instruction.open("a") as stream:
+            stream.write("\n" + elastic_marker + "\n"
+                         "To resize research capacity without restarting infrastructure, use "
+                         "hermes-local --ollama-fleet --fleet-home \"$HERMES_HOME\" --workers N. "
+                         "Zero pauses dispatch and releases excess coding GPU memory after inference drains; "
+                         "the manager and approval replicas remain loaded. Restoring workers may require "
+                         "waiting for other GPU jobs to finish. Never kill other jobs to reclaim GPUs.\n")
     print(f"Native Kanban: default director + {len(FLEET_ROLES)} specialists; "
           f"up to {cap} concurrent dispatched tasks.", flush=True)
 
@@ -821,8 +830,8 @@ def set_live_workers(args):
     if state.get("ActiveState") != "active" or str(data.get("pid")) != state.get("MainPID"):
         raise RuntimeError("Persistent fleet not ready; start it before adjusting workers.")
     limit = data.get("worker_limit")
-    if type(limit) is not int or not 1 <= limit <= 8:
-        raise RuntimeError("Restart the fleet once with the updated launcher to enable live worker control.")
+    if type(limit) is not int or not 1 <= limit <= 8 or not data.get("elastic_workers"):
+        raise RuntimeError("Restart the fleet once with the updated launcher to enable GPU-releasing worker control.")
     n = args.workers
     if not 0 <= n <= limit:
         raise RuntimeError(f"This fleet supports 0–{limit} concurrent dispatched workers.")
@@ -831,8 +840,9 @@ def set_live_workers(args):
         settings["max_in_progress"] = n
     # The native gateway re-reads these settings on every dispatch tick.
     write_fleet_config(home, {"kanban": settings}, Path(data["owner"]), Path(data["source"]))
-    print("Dispatch paused; existing workers drain normally." if not n else
-          f"Worker limit set to {n}; existing workers drain or new workers spawn on the next dispatcher tick.",
+    print("Dispatch paused; excess inference replicas drain and release VRAM." if not n else
+          f"Worker target set to {n}; excess replicas drain and release VRAM, or retired replicas reload. "
+          "The supervisor applies this asynchronously. A GPU must be available before it can reload.",
           flush=True)
     return 0
 
@@ -992,6 +1002,7 @@ class ManagedFleetWorker:
         self.url = None
         self.alias = None
         self.retry_at = 0
+        self.retiring = False
 
     def close(self):
         self.scope.close()
@@ -1014,8 +1025,38 @@ class ManagedFleetWorker:
         self.url, self.alias = url, alias
         return url, alias
 
+    def retire_if_idle(self, pool):
+        """No new admissions after this point; never kill an admitted request."""
+        pool.set_available(self.url, False)
+        if not self.retiring:
+            self.retiring = True
+            print(f"Draining replica {self.url} before releasing its GPU.", flush=True)
+        if self.process is not None and pool.inflight(self.url) == 0:
+            self.close()
+            self.retry_at = 0
+            print(f"Retired replica {self.url}; its owned Ollama processes have stopped.", flush=True)
+
+    def restore_preflight(self):
+        """Recheck the retired GPU: another job may now legitimately own its memory."""
+        if not self.worker_args:
+            return  # injectable test worker
+        gpu, port, model, context, _, _, _, mtp, slots = self.worker_args
+        check_ports(port, 1)
+        if model == QWEN4_FLEET_DEFAULT:
+            memory = gpu_memory_inventory()
+            if gpu not in memory:
+                raise RuntimeError(f"GPU {gpu} is no longer visible.")
+            need = estimated_qwen4_vram(context, mtp, slots)
+            if memory[gpu][1] < need:
+                raise RuntimeError(f"GPU {gpu} has {memory[gpu][1]} MiB free; "
+                                   f"restoring the saved context requires approximately {need} MiB. "
+                                   "No other process will be stopped.")
+
     def recover_if_needed(self, pool):
         if self.process is not None and self.process.poll() is None:
+            if self.retiring:
+                pool.set_available(self.url, True)
+                self.retiring = False
             return
         pool.set_available(self.url, False)
         if time.monotonic() < self.retry_at:
@@ -1023,13 +1064,43 @@ class ManagedFleetWorker:
         self.close()
         print(f"Restarting only failed Ollama replica {self.url}; healthy peers remain available.", flush=True)
         try:
+            self.restore_preflight()
             self.start()
         except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
             self.retry_at = time.monotonic() + 30
             print(f"Replica recovery failed at {self.url}: {exc}; retry in 30 seconds.", file=sys.stderr, flush=True)
         else:
+            self.retiring = False
             pool.set_available(self.url, True)
             print(f"Replica restored: {self.url}", flush=True)
+
+
+def desired_worker_count(home, owner, source, limit):
+    """Read the same native live concurrency settings used by the dispatcher."""
+    _, config, _ = read_fleet_config(home, owner, source)
+    kanban = config.get("kanban", {})
+    if not isinstance(kanban, dict):
+        raise RuntimeError("Invalid Kanban config; retaining previous GPU target.")
+    running = kanban.get("max_in_progress", min(6, limit))
+    spawn = kanban.get("max_spawn", running)
+    if type(running) is not int or running < 1 or type(spawn) is not int or spawn < 0:
+        raise RuntimeError("Invalid Kanban concurrency; retaining previous GPU target.")
+    return min(limit, running, spawn)
+
+
+def reconcile_elastic_workers(workers, pool, coding_slots, desired):
+    """Keep one coding/manager replica plus N research replicas, and approvals."""
+    keep = min(coding_slots, max(1, desired + 1))
+    # First remove every surplus replica from routing, even if an earlier
+    # replica is still draining. No new inference will extend the drain.
+    for worker in workers[keep:coding_slots]:
+        pool.set_available(worker.url, False)
+    for worker in workers[keep:coding_slots]:
+        worker.retire_if_idle(pool)
+    # Separate approval replica is always retained. In shared mode the
+    # first coding replica also hosts approvals.
+    for worker in list(workers[:keep]) + list(workers[coding_slots:]):
+        worker.recover_if_needed(pool)
 
 
 def serve_persistent(args, stack, hermes, home, config, env, owner, source, coder_url, workers, pool, coding_slots):
@@ -1043,9 +1114,20 @@ def serve_persistent(args, stack, hermes, home, config, env, owner, source, code
     gateway_scope = ExitStack()
     stack.callback(gateway_scope.close)
 
+    limit = max(1, min(8, coding_slots - 1))
+    desired = desired_worker_count(home, owner, source, limit)
+    last_config_error = None
+
     def recover_workers():
-        for worker in workers:
-            worker.recover_if_needed(pool)
+        nonlocal desired, last_config_error
+        try:
+            desired = desired_worker_count(home, owner, source, limit)
+            last_config_error = None
+        except (OSError, RuntimeError, ValueError) as exc:
+            if str(exc) != last_config_error:
+                print(f"Keeping last GPU target ({desired}): {exc}", file=sys.stderr, flush=True)
+                last_config_error = str(exc)
+        reconcile_elastic_workers(workers, pool, coding_slots, desired)
 
     def start_gateway():
         gateway_scope.close()
@@ -1072,7 +1154,7 @@ def serve_persistent(args, stack, hermes, home, config, env, owner, source, code
             with os.fdopen(fd, "w") as stream:
                 json.dump({"pid": os.getpid(), "hermes": hermes, "owner": str(owner),
                            "source": str(source), "coder_url": coder_url,
-                           "worker_limit": max(1, min(8, coding_slots - 1))}, stream)
+                           "worker_limit": limit, "elastic_workers": True}, stream)
             os.replace(tmp, ready)
         finally:
             if os.path.exists(tmp):
@@ -1276,7 +1358,7 @@ def main():
     parser.add_argument("--tui", action="store_true")
     parser.add_argument("--persistent", action="store_true", help="boot-enabled user service, native Kanban team and independent frontend")
     parser.add_argument("--attach", action="store_true", help="reconnect to an existing --persistent fleet without modifying or restarting its service")
-    parser.add_argument("--workers", type=int, metavar="N", help="change running persistent fleet's native Kanban worker limit; 0 drains and pauses dispatch")
+    parser.add_argument("--workers", type=int, metavar="N", help="change live worker count and release unused GPUs after draining; 0 pauses research dispatch")
     parser.add_argument("--fleet-service", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--fleet-home", type=Path, help="private persistent fleet directory; defaults to a new saved session")
     parser.add_argument("--resume", metavar="ID", help="resume a saved Hermes conversation (or latest); requires --fleet-home")

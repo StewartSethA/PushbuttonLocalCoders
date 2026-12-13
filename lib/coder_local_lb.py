@@ -112,12 +112,20 @@ class Pool:
                 if backend["url"] != url:
                     continue
                 key = id(backend)
+                was_available = key not in self._unavailable
                 if available:
                     self._unavailable.discard(key)
                 else:
                     self._unavailable.add(key)
-                if self._prefix is not None:
+                if self._prefix is not None and was_available != available:
                     self._prefix.pop(key, None)
+
+    def inflight(self, url):
+        """Count requests admitted before a replica was removed from routing."""
+        with self._lock:
+            if self._active is None:
+                raise RuntimeError("Draining requires least-busy request accounting.")
+            return sum(self._active[id(b)] for b in self.backends if b["url"] == url)
 
     def available_count(self):
         with self._lock:

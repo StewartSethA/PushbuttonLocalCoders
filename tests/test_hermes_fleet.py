@@ -52,6 +52,84 @@ class FleetTest(unittest.TestCase):
         pool.release(a)
         worker.close()
 
+    def test_cold_retirement_drains_inflight_and_preserves_manager_approval(self):
+        from coder_local_lb import Pool
+        from unittest.mock import Mock
+        backends = [{"url": str(i)} for i in range(7)]
+        pool = Pool(backends, least_busy=True, prefix_affinity=True)
+        workers = [fleet.ManagedFleetWorker((), {}) for _ in range(8)]
+        for i, worker in enumerate(workers):
+            worker.url, worker.alias = str(i), "same"
+            worker.process = Mock(poll=lambda: None)
+            worker.scope.callback(Mock())
+        # Arrange an admitted request on the last coding replica.
+        for i in range(6):
+            pool.set_available(str(i), False)
+        active = pool.next()
+        self.assertIs(active, backends[6])
+        for i in range(6):
+            pool.set_available(str(i), True)
+        with patch.object(fleet, "start_worker") as launch:
+            fleet.reconcile_elastic_workers(workers, pool, 7, 0)
+            self.assertEqual(pool.available_count(), 1)
+            self.assertIsNotNone(workers[6].process)
+            self.assertIsNotNone(workers[0].process)
+            self.assertIsNotNone(workers[7].process)
+            self.assertTrue(all(w.process is None for w in workers[1:6]))
+            pool.release(active)
+            fleet.reconcile_elastic_workers(workers, pool, 7, 0)
+            self.assertIsNone(workers[6].process)
+            launch.assert_not_called()
+        # Restore exactly four research replicas, not the full fleet.
+        def launch(stack, *args, **kwargs):
+            kwargs["processes"].append(Mock(poll=lambda: None))
+            return launched.pop(0), "same"
+        launched = ["1", "2", "3", "4"]
+        with patch.object(fleet, "start_worker", side_effect=launch):
+            fleet.reconcile_elastic_workers(workers, pool, 7, 4)
+        self.assertEqual(pool.available_count(), 5)
+        self.assertTrue(all(w.process is not None for w in workers[:5]))
+        self.assertIsNone(workers[5].process)
+        self.assertIsNone(workers[6].process)
+        self.assertIsNotNone(workers[7].process)
+        for worker in workers:
+            worker.close()
+
+    def test_restore_before_drain_finishes_does_not_reload_replica(self):
+        from coder_local_lb import Pool
+        from unittest.mock import Mock
+        backend = {"url": "a"}
+        pool = Pool([backend], least_busy=True)
+        worker = fleet.ManagedFleetWorker((), {})
+        worker.url, worker.alias = "a", "same"
+        original = worker.process = Mock(poll=lambda: None)
+        active = pool.next()
+        worker.retire_if_idle(pool)
+        self.assertEqual(pool.available_count(), 0)
+        worker.recover_if_needed(pool)
+        self.assertEqual(pool.available_count(), 1)
+        self.assertIs(worker.process, original)
+        pool.release(active)
+        worker.close()
+
+    def test_restore_does_not_displace_other_gpu_work(self):
+        worker = fleet.ManagedFleetWorker(
+            ("GPU-a", 19280, fleet.QWEN4_FLEET_DEFAULT, 65536, None, "ollama", 1, 3, 1), {})
+        with patch.object(fleet, "check_ports"), \
+             patch.object(fleet, "gpu_memory_inventory", return_value={"GPU-a": (32768, 1000)}):
+            with self.assertRaisesRegex(RuntimeError, "No other process will be stopped"):
+                worker.restore_preflight()
+
+    def test_desired_worker_count_follows_native_caps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fleet.write_fleet_config(home, {"kanban": {"max_in_progress": 6, "max_spawn": 0}})
+            self.assertEqual(fleet.desired_worker_count(home, home, home, 6), 0)
+            fleet.write_fleet_config(home, {"kanban": {"max_spawn": 4}})
+            self.assertEqual(fleet.desired_worker_count(home, home, home, 6), 4)
+            fleet.write_fleet_config(home, {"kanban": {"max_spawn": 8}})
+            self.assertEqual(fleet.desired_worker_count(home, home, home, 6), 6)
+
     def test_gpu_selection_skips_occupied_cards_and_keeps_exact_requested_count(self):
         from types import SimpleNamespace
         cards = ["a", "b", "c", "d"]
@@ -103,7 +181,7 @@ class FleetTest(unittest.TestCase):
             (home / ".pushbutton-fleet").write_text("saved")
             (home / ".fleet-ready").write_text(json.dumps({
                 "pid": 123, "owner": str(home), "source": str(home),
-                "worker_limit": 6}))
+                "worker_limit": 6, "elastic_workers": True}))
             fleet.write_fleet_config(home, {"kanban": {"max_in_progress": 6, "max_spawn": 6}})
             with patch.object(fleet.subprocess, "run", return_value=SimpleNamespace(
                     stdout="ActiveState=active\nMainPID=123\n")) as call:
