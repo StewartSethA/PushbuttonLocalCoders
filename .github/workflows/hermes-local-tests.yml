@@ -86,7 +86,7 @@ jobs:
       - name: Python syntax
         run: python3 -m py_compile lib/claude_local_plan.py
       - name: CUDA build-tool regressions
-        run: python3 -m unittest -v tests.test_frontend_startup.CapacityIntegrationTests.test_frontends_skip_broken_ninja_wrapper tests.test_frontend_startup.CapacityIntegrationTests.test_hermes_qwen4_bypasses_old_cuda_cache
+        run: python3 -m unittest -v tests.test_frontend_startup.CapacityIntegrationTests.test_frontends_skip_broken_ninja_wrapper tests.test_frontend_startup.CapacityIntegrationTests.test_hermes_qwen4_bypasses_old_cuda_cache tests.test_frontend_startup.CapacityIntegrationTests.test_private_hostcc_retries_with_isolated_package_cache
       - name: RAG model planning regressions
         run: python3 -m unittest discover -s tests -p test_rag_models.py -v
       - name: Install YAML parser for native Hermes configuration tests

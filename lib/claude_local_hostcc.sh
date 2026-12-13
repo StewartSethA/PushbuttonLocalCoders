@@ -38,6 +38,31 @@ claude_local_use_hostcc() {
     return 0
 }
 
+claude_local_install_private_hostcc() {
+    local mm="$1" state="$2" hostprefix="$3" preferred="$4"
+    local attempt retry_root
+    # The first attempt reuses the normal cache. A corrupt archive must never
+    # be accepted or repeatedly extracted from that cache. Retry in isolated
+    # private roots instead of cleaning shared caches or deleting environments.
+    for attempt in 1 2 3; do
+        if (( attempt == 1 )); then
+            if MAMBA_ROOT_PREFIX="$state/micromamba-root" "$mm" create -y -p "$hostprefix" \
+                -c conda-forge "gcc=$preferred" "gxx=$preferred"; then
+                return 0
+            fi
+        else
+            retry_root="$(mktemp -d "$state/micromamba-hostcc-retry.XXXXXXXX")" || return 1
+            echo "[claude-local] Compiler installation retry $attempt/3 with fresh package cache: $retry_root" >&2
+            if MAMBA_ROOT_PREFIX="$retry_root" CONDA_PKGS_DIRS="$retry_root/pkgs" \
+                "$mm" create -y -p "$hostprefix" -c conda-forge "gcc=$preferred" "gxx=$preferred"; then
+                return 0
+            fi
+        fi
+    done
+    echo "[claude-local] Private GCC $preferred installation failed after three attempts. Package integrity checks remain enabled. Inspect the errors above and check storage/RAM if corruption persists." >&2
+    return 1
+}
+
 claude_local_prepare_hostcc() {
     local state="${CLAUDE_LOCAL_STATE:-$HOME/.local/share/pushbutton/claude-local}"
     local cc cxx major hostprefix mm preferred="${PUSHBUTTON_HOST_GCC:-12}" max_major=14 nvcc_version
@@ -83,8 +108,7 @@ claude_local_prepare_hostcc() {
     if [[ ! -x "$hostprefix/bin/gcc" || ! -x "$hostprefix/bin/g++" ]]; then
         mm="$(claude_local_bootstrap_micromamba "$state")" || return 1
         echo "[claude-local] Installing private GCC $preferred compiler (system compiler unchanged)..." >&2
-        MAMBA_ROOT_PREFIX="$state/micromamba-root" "$mm" create -y -p "$hostprefix" \
-          -c conda-forge "gcc=$preferred" "gxx=$preferred" || return 1
+        claude_local_install_private_hostcc "$mm" "$state" "$hostprefix" "$preferred" || return 1
     fi
     claude_local_use_hostcc "$hostprefix/bin/gcc" "$hostprefix/bin/g++" || return 1
     export PUSHBUTTON_HOSTCC_KEY="gcc$preferred"

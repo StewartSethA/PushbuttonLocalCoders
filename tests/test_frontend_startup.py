@@ -126,6 +126,41 @@ ensure_llamacpp
 [[ "$(wc -l < "$CAPTURE")" == 1 ]]
 """)
 
+    def test_private_hostcc_retries_with_isolated_package_cache(self):
+        helper = ROOT / "lib" / "claude_local_hostcc.sh"
+        fake = self.root / "micromamba"
+        fake.write_text("""#!/bin/bash
+printf '%s|%s\\n' "$MAMBA_ROOT_PREFIX" "$CONDA_PKGS_DIRS" >> "$RETRY_LOG"
+if [[ "$MAMBA_ROOT_PREFIX" == */micromamba-root ]]; then
+    echo 'ZIP bad CRC' >&2
+    exit 1
+fi
+[[ "$CONDA_PKGS_DIRS" == "$MAMBA_ROOT_PREFIX/pkgs" ]] || exit 2
+[[ "$*" == *'gcc=12 gxx=12'* ]] || exit 3
+if [[ "$FAIL_ALL" == 1 ]]; then exit 4; fi
+exit 0
+""")
+        fake.chmod(0o755)
+        for fail_all in (False, True):
+            with self.subTest(fail_all=fail_all):
+                log = self.root / "retry.log"
+                log.write_text("")
+                env = dict(os.environ, RETRY_LOG=str(log), FAIL_ALL=str(int(fail_all)),
+                           CONDA_PKGS_DIRS=str(self.root / "existing-cache"))
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; claude_local_install_private_hostcc "$2" "$3" "$3/gcc-12" 12',
+                     "bash", str(helper), str(fake), str(self.root)],
+                    env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, int(fail_all), result.stderr)
+                attempts = [line.split("|") for line in log.read_text().splitlines()]
+                self.assertEqual(len(attempts), 3 if fail_all else 2)
+                self.assertEqual(attempts[0], [str(self.root / "micromamba-root"),
+                                               str(self.root / "existing-cache")])
+                self.assertEqual(len({root for root, _ in attempts}), len(attempts))
+                for root, cache in attempts[1:]:
+                    self.assertEqual(cache, root + "/pkgs")
+                    self.assertTrue(pathlib.Path(root).is_dir())
+
     def test_frontends_skip_broken_ninja_wrapper(self):
         broken, working = self.root / "broken", self.root / "working"
         broken.mkdir()
