@@ -169,11 +169,39 @@ hermes-local --ollama-fleet qwen4 --gpus 8 --persistent --tui
 This enables a per-fleet systemd user service, reuses a stable private fleet
 home (default ~/.local/state/pushbutton/hermes-fleets/persistent), starts the
 GPU router and native Hermes gateway, and initializes Kanban. The existing
-fleet root is the director; five specialist profiles handle literature,
-theory, implementation, experiments and independent review. They use the
+fleet root is the director; seven specialist profiles handle literature,
+theory, implementation, experiments, review, data and replication. They use the
 same local inference router and dedicated smart-approval GPU. Dispatch is
 bounded by available coding slots (one reserved for interactive work where
-possible, up to six dispatched tasks). The UI can exit independently.
+possible, initially up to six dispatched tasks). The UI can exit independently.
+Adjust concurrency without restarting the GPU fleet:
+
+    hermes-local --ollama-fleet --fleet-home PATH --workers 4
+    hermes-local --ollama-fleet --fleet-home PATH --workers 0
+    hermes-local --ollama-fleet --fleet-home PATH --workers 6
+
+Zero pauses new dispatch; existing workers finish normally. The native
+gateway hot-reloads these caps. The limit is at most eight and depends on
+available coding GPUs; live changes persist across restarts. Profiles and
+task history are retained. Retire named specialists by stopping new
+assignments and reassigning queued tasks using native Kanban, not deleting
+profiles. For a running task, use the native reclaim operation only after
+checkpointing; it may interrupt current work.
+
+Unmasked Qwen4 allocations choose suitable free GPUs instead of assuming
+the first N indices are available. An explicit GPU count never silently
+shrinks; omitting the count chooses the largest eligible allocation.
+Explicit CUDA_VISIBLE_DEVICES masks retain their ordering. Impossible
+allocations exit with status 78 under systemd instead of repeatedly restarting.
+Persistent profiles deny common commands that stop/restart their own
+gateway and fleet service, and verify these rules through Hermes's dry-run
+approval evaluator. These conservative patterns are not OS isolation and
+cannot prevent every indirect shell/script invocation or same-user signal.
+Do not schedule self-restarts from the agent. Run downloads and long
+experiments independently (for example with systemd-run --user --unit
+talkie-download --working-directory "$PWD" /bin/bash /absolute/path/to/download.sh);
+record the unit/job ID and inspect it before retrying. Interactive turns
+are not automatically replayed after interruption; Kanban owns task recovery.
 
 Use --fleet-home PATH to reuse a previously saved fleet directory rather than
 creating the default persistent one. Re-run the same command from the same

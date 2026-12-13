@@ -19,6 +19,43 @@ import hermes_ollama_fleet as fleet
 
 class FleetTest(unittest.TestCase):
 
+    def test_gpu_selection_skips_occupied_cards_and_keeps_exact_requested_count(self):
+        from types import SimpleNamespace
+        cards = ["a", "b", "c", "d"]
+        memory = {"a": (32768, 8500), "b": (32768, 32000),
+                  "c": (32768, 32000), "d": (32768, 16941)}
+        args = SimpleNamespace(gpus=2, context="auto", mtp=3, min_free_vram_mib=None,
+            model=fleet.QWEN4_FLEET_DEFAULT, approval_model=fleet.QWEN4_FLEET_DEFAULT,
+            approval_context=65536, approval_slots=2)
+        with patch.object(fleet, "gpu_memory_inventory", return_value=memory):
+            self.assertEqual(fleet.choose_gpu_allocation(cards, 2, args), ["b", "c"])
+            args.gpus = 4
+            with self.assertRaises(fleet.FleetAllocationError):
+                fleet.choose_gpu_allocation(cards, 4, args)
+            args.gpus = None
+            self.assertEqual(fleet.choose_gpu_allocation(cards, 4, args), ["b", "c"])
+
+    def test_live_worker_control_pauses_and_restores_without_restart(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".pushbutton-fleet").write_text("saved")
+            (home / ".fleet-ready").write_text(json.dumps({
+                "pid": 123, "owner": str(home), "source": str(home),
+                "worker_limit": 6}))
+            fleet.write_fleet_config(home, {"kanban": {"max_in_progress": 6, "max_spawn": 6}})
+            with patch.object(fleet.subprocess, "run", return_value=SimpleNamespace(
+                    stdout="ActiveState=active\nMainPID=123\n")) as call:
+                self.assertEqual(fleet.set_live_workers(SimpleNamespace(fleet_home=home, workers=0)), 0)
+                self.assertEqual(json.loads((home / "config.yaml").read_text())["kanban"],
+                                 {"max_in_progress": 6, "max_spawn": 0})
+                self.assertEqual(fleet.set_live_workers(SimpleNamespace(fleet_home=home, workers=4)), 0)
+                self.assertEqual(json.loads((home / "config.yaml").read_text())["kanban"],
+                                 {"max_in_progress": 4, "max_spawn": 4})
+                with self.assertRaisesRegex(RuntimeError, "0–6"):
+                    fleet.set_live_workers(SimpleNamespace(fleet_home=home, workers=7))
+                self.assertTrue(all(c.args[0][2] == "show" for c in call.call_args_list))
+
     def test_persistent_service_failure_surfaces_journal(self):
         from types import SimpleNamespace
         outputs = [
@@ -77,6 +114,7 @@ class FleetTest(unittest.TestCase):
         unit = fleet.persistent_unit(home, argv, Path("/tmp/project%name"),
                                     {"PATH": "/bin", "OPENAI_API_KEY": "private-secret"})
         self.assertIn("Restart=on-failure", unit)
+        self.assertIn("RestartPreventExitStatus=78", unit)
         self.assertIn("WantedBy=default.target", unit)
         self.assertIn("\nWorkingDirectory=/tmp/project%%name\n", unit)
         self.assertNotIn("private-secret", unit)
@@ -112,18 +150,20 @@ class FleetTest(unittest.TestCase):
                       "approvals": {"mode": "smart"}}
             with patch.object(fleet.subprocess, "run", side_effect=fake_run) as run:
                 fleet.setup_kanban_team("hermes", home, config, env, home, home, 7)
-                self.assertEqual(len(list((home / "profiles").iterdir())), 5)
+                self.assertEqual(len(list((home / "profiles").iterdir())), len(fleet.FLEET_ROLES))
                 manager = json.loads((home / "config.yaml").read_text())
                 self.assertEqual(manager["kanban"]["max_in_progress"], 6)
                 self.assertEqual(manager["kanban"]["orchestrator_profile"], "default")
                 worker = home / "profiles/pushbutton-reviewer"
                 soul = worker / "SOUL.md"
                 soul.write_text("custom persona")
+                fleet.write_fleet_config(home, {"kanban": {"max_spawn": 0}})
                 fleet.setup_kanban_team("hermes", home, config, env, home, home, 3)
                 self.assertEqual(soul.read_text(), "custom persona")
                 self.assertEqual(json.loads((home / "config.yaml").read_text())["kanban"]["max_in_progress"], 2)
+                self.assertEqual(json.loads((home / "config.yaml").read_text())["kanban"]["max_spawn"], 0)
                 self.assertFalse(json.loads((worker / "config.yaml").read_text())["kanban"]["dispatch_in_gateway"])
-                self.assertEqual(sum(c.args[0][1:3] == ["profile", "create"] for c in run.call_args_list), 5)
+                self.assertEqual(sum(c.args[0][1:3] == ["profile", "create"] for c in run.call_args_list), len(fleet.FLEET_ROLES))
 
     def test_qwen4_alias_and_explicit_tags(self):
         self.assertEqual(fleet.resolve_fleet_model("qwen4"), "fabricaai/qwen4-unsloth:ud-iq3_s-q8")

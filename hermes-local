@@ -41,6 +41,7 @@ usage() {
 cat <<'EOF'
 Usage:
   hermes-local --ollama-fleet [MODEL] [--gpus N] [--persistent] [--tui] [--help]
+  hermes-local --ollama-fleet [--fleet-home PATH] --workers N
   hermes-local [MODEL [MODEL [MODEL [MODEL]]]] [options]
 
 Models use the same positional mapping as claude-local:

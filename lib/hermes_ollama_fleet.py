@@ -184,14 +184,11 @@ def thread_budget(count):
     return max(1, min(8, n // count))
 
 
-def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, mtp=0,
-                         approval_context=None, approval_slots=1):
-    """Check available, not nominal, VRAM before starting any model workers.
+class FleetAllocationError(RuntimeError):
+    """An invalid/unavailable allocation requires operator action, not a restart loop."""
 
-    The default threshold is a conservative estimate for the known Qwen4
-    variant at 64K context, not a guarantee that every runtime will fit.
-    Other tags/contexts require an explicit threshold for a hard preflight.
-    """
+
+def gpu_memory_inventory():
     raw = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=uuid,memory.total,memory.free",
          "--format=csv,noheader,nounits"], text=True)
@@ -203,9 +200,67 @@ def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, 
                 memory[fields[0]] = (int(fields[1]), int(fields[2]))
             except ValueError:
                 continue
+    return memory
+
+
+def choose_gpu_allocation(devices, count, args):
+    """Choose a fitting coding/approval split; never shrink an explicit count."""
+    memory = gpu_memory_inventory()
+    if any(gpu not in memory for gpu in devices):
+        raise FleetAllocationError("Cannot query free VRAM for all visible GPUs.")
+    ranked = sorted(devices, key=lambda gpu: memory[gpu][1], reverse=True)
+    minimum = args.min_free_vram_mib
+    coding_context = 65536 if args.context == "auto" else args.context
+    approval_context = getattr(args, "approval_context", None)
+    requested_slots = getattr(args, "approval_slots", None)
+    approval_slots = requested_slots or 1
+
+    def fits(gpu, model, context, mtp, slots):
+        need = minimum if minimum is not None else (
+            estimated_qwen4_vram(context, mtp, slots) if model == QWEN4_FLEET_DEFAULT else 0)
+        return memory[gpu][1] >= need
+
+    # Prefer maximum eligible count, then strongest coding GPUs. Consider
+    # each approval candidate because its context/slot requirements differ.
+    for n in range(count, 0, -1):
+        if args.gpus is not None and n != count:
+            break
+        if n == 1:
+            if (args.approval_model != args.model or approval_context is not None
+                    or requested_slots not in (None, 2)):
+                continue
+            candidate = next((gpu for gpu in ranked
+                              if fits(gpu, args.model, coding_context, args.mtp, 2)), None)
+            if candidate:
+                return [candidate]
+            continue
+        for reviewer in reversed(ranked):
+            if not fits(reviewer, args.approval_model, approval_context or coding_context,
+                        0, approval_slots):
+                continue
+            coders = [gpu for gpu in ranked if gpu != reviewer
+                      and fits(gpu, args.model, coding_context, args.mtp, 1)]
+            if len(coders) >= n - 1:
+                return coders[:n - 1] + [reviewer]
+    detail = ", ".join(f"{gpu}: {memory[gpu][1]} MiB free" for gpu in ranked)
+    raise FleetAllocationError(f"No fitting allocation for {'requested ' + str(count) if args.gpus is not None else 'any'} "
+                               f"GPU(s), including the smart-approval worker. {detail}. "
+                               "Use fewer GPUs, free only processes you control, or specify CUDA_VISIBLE_DEVICES. "
+                               "No existing processes were stopped.")
+
+
+def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, mtp=0,
+                         approval_context=None, approval_slots=1):
+    """Check available, not nominal, VRAM before starting any model workers.
+
+    The default threshold is a conservative estimate for the known Qwen4
+    variant at 64K context, not a guarantee that every runtime will fit.
+    Other tags/contexts require an explicit threshold for a hard preflight.
+    """
+    memory = gpu_memory_inventory()
     missing = [gpu for gpu in devices if gpu not in memory]
     if missing:
-        raise RuntimeError("Cannot query free VRAM for selected GPU(s): " + ", ".join(missing))
+        raise FleetAllocationError("Cannot query free VRAM for selected GPU(s): " + ", ".join(missing))
     print(f"VRAM preflight: {len(devices)} GPU(s), free "
           f"{min(memory[gpu][1] for gpu in devices)}–"
           f"{max(memory[gpu][1] for gpu in devices)} MiB.", flush=True)
@@ -240,7 +295,7 @@ def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, 
         detail = "\n".join(blocked[:4])
         if len(blocked) > 4:
             detail += f"\n... and {len(blocked) - 4} more"
-        raise RuntimeError(f"Insufficient free VRAM on {len(blocked)}/{len(devices)} requested GPUs:\n"
+        raise FleetAllocationError(f"Insufficient free VRAM on {len(blocked)}/{len(devices)} requested GPUs:\n"
                            f"{detail}\n"
                            "Inspect nvidia-smi and free only GPUs you control, or explicitly select fewer GPUs. "
                            "No existing processes were stopped.")
@@ -414,11 +469,24 @@ def ensure_hermes():
 # Additional operator-selected guardrails. These are intentionally conservative
 # globs, not a shell parser or a substitute for OS sandboxing.
 PROCESS_DENY = ["*pkill *", "*killall *", "*pkill", "*killall"]
+PERSISTENT_DENY = PROCESS_DENY + [
+    "*systemctl*stop*pushbutton-hermes-*", "*systemctl*restart*pushbutton-hermes-*",
+    "*systemctl*disable*pushbutton-hermes-*", "*systemctl*kill*pushbutton-hermes-*",
+    "*hermes*gateway stop*", "*hermes*gateway restart*", "*hermes*gateway uninstall*",
+]
+PERSISTENT_GUARD_PROBES = [
+    "systemctl --user restart pushbutton-hermes-probe.service",
+    "systemctl --user stop pushbutton-hermes-probe.service",
+    "hermes gateway restart",
+]
 
 
-def verify_process_guard(hermes, env):
-    """Ask the installed Hermes dry-run evaluator; never execute either command."""
-    for command in ("pkill pushbutton-probe-no-such-process", "killall pushbutton-probe-no-such-process"):
+def verify_process_guard(hermes, env, persistent=False):
+    """Ask the installed Hermes dry-run evaluator; never execute the commands."""
+    probes = ["pkill pushbutton-probe-no-such-process", "killall pushbutton-probe-no-such-process"]
+    if persistent:
+        probes += PERSISTENT_GUARD_PROBES
+    for command in probes:
         result = subprocess.run([hermes, "approvals", "test", "--json", "--", command],
                                 env=env, capture_output=True, text=True, timeout=30)
         try:
@@ -592,7 +660,9 @@ FLEET_ROLES = {
     "pushbutton-theory": "Hypotheses, mathematical reasoning and alternative explanations.",
     "pushbutton-coder": "Implementation, tests and reproducible research software.",
     "pushbutton-experiments": "Experimental design, execution, metrics and raw results.",
-    "pushbutton-reviewer": "Independent criticism, replication and acceptance review.",
+    "pushbutton-reviewer": "Independent criticism and acceptance review.",
+    "pushbutton-data": "Data preparation, instrumentation, provenance and quantitative analysis.",
+    "pushbutton-replication": "Independent replication and robustness experiments.",
 }
 
 
@@ -618,11 +688,26 @@ def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
         subprocess.run([hermes, *args], env=env, stdin=subprocess.DEVNULL,
                        check=True, timeout=180)
 
-    cap = max(1, min(6, coding_slots - 1))
+    limit = max(1, min(8, coding_slots - 1))
+    _, saved, _ = read_fleet_config(home, owner, source)
+    previous = saved.get("kanban", {})
+    if not isinstance(previous, dict):
+        raise RuntimeError("Invalid saved Kanban config; expected a mapping.")
+    # Reuse live worker limits (including max_spawn=0 pause) on restart.
+    # Clamp only when physical capacity shrinks, not when increasing it.
+    def cap_value(key, fallback, lower):
+        value = previous.get(key, fallback)
+        if type(value) is not int or value < lower:
+            raise RuntimeError(f"Invalid Kanban {key}: {value!r}")
+        return min(value, limit)
+    cap = cap_value("max_in_progress", min(6, limit), 1)
+    spawn = min(cap, cap_value("max_spawn", cap, 0))
     kanban = {"dispatch_in_gateway": True, "auto_decompose": True,
               "orchestrator_profile": "default", "default_assignee": "pushbutton-coder",
               "max_in_progress": cap, "max_in_progress_per_profile": 1,
-              "max_spawn": cap, "reconcile_orphans": True}
+              "max_spawn": spawn, "reconcile_orphans": True}
+    if "default_workdir" not in previous:
+        kanban["default_workdir"] = str(Path.cwd())
     write_fleet_config(home, {"kanban": kanban}, owner, source)
     for role, description in FLEET_ROLES.items():
         path = home / "profiles" / role
@@ -638,6 +723,22 @@ def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
             soul.write_text(description + "\nUse durable Kanban tasks and preserve evidence on disk.\n")
     command("tools", "enable", "kanban")
     command("kanban", "init")
+    # Keep existing persona intact. Make the durable-task contract explicit.
+    instruction = home / "SOUL.md"
+    marker = "<!-- pushbutton-persistent-research -->"
+    current = instruction.read_text() if instruction.exists() else ""
+    if marker not in current:
+        with instruction.open("a") as stream:
+            stream.write("\n\n" + marker + "\n"
+                         "For autonomous research, use durable Kanban cards with acceptance criteria, "
+                         "dependencies and on-disk checkpoints before launching long work. "
+                         "Do not stop, restart or replace your gateway, model router, GPU workers "
+                         "or their supervisor. Report infrastructure changes for operator action. "
+                         "Start long-running downloads and experiments as separately supervised "
+                         "jobs with logs and durable job IDs; do not rely on the life of a chat turn. "
+                         "Inspect existing job state before restarting or retrying work. "
+                         "On task completion generate evidence-driven follow-up cards as appropriate. "
+                         "Use fresh workers rather than indefinitely extending one conversation.\n")
     print(f"Native Kanban: default director + {len(FLEET_ROLES)} specialists; "
           f"up to {cap} concurrent dispatched tasks.", flush=True)
 
@@ -694,11 +795,46 @@ def persistent_unit(home, argv, cwd, environ):
              "WorkingDirectory=" + working_dir,
              # ':' disables systemd's $VAR expansion; no shell is involved.
              "ExecStart=:" + " ".join(systemd_quote(a) for a in cmd),
-             "Restart=on-failure", "RestartSec=15s", "TimeoutStopSec=120s",
+             "Restart=on-failure", "RestartPreventExitStatus=78", "RestartSec=15s", "TimeoutStopSec=120s",
              "KillMode=control-group", "UMask=0077"]
     lines.extend("Environment=" + systemd_quote(k + "=" + environ[k])
                  for k in keys if k in environ)
     return "\n".join(lines + ["[Install]", "WantedBy=default.target", ""])
+
+
+def set_live_workers(args):
+    """Adjust native hot-reloaded Kanban limits without restarting processes."""
+    home = persistent_home(args)
+    if home.is_symlink() or not (home / ".pushbutton-fleet").is_file():
+        raise RuntimeError(f"Not a saved fleet: {home}")
+    if home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o077:
+        raise RuntimeError(f"Fleet home must be private and owned by this user: {home}")
+    unit = "pushbutton-hermes-" + hashlib.sha256(str(home).encode()).hexdigest()[:16] + ".service"
+    status = subprocess.run(["systemctl", "--user", "show", unit,
+                             "--property=MainPID,ActiveState"], capture_output=True,
+                            text=True, timeout=15, check=True)
+    state = dict(line.split("=", 1) for line in status.stdout.splitlines() if "=" in line)
+    try:
+        data = json.loads((home / ".fleet-ready").read_text())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Persistent fleet not ready; start it before adjusting workers.") from exc
+    if state.get("ActiveState") != "active" or str(data.get("pid")) != state.get("MainPID"):
+        raise RuntimeError("Persistent fleet not ready; start it before adjusting workers.")
+    limit = data.get("worker_limit")
+    if type(limit) is not int or not 1 <= limit <= 8:
+        raise RuntimeError("Restart the fleet once with the updated launcher to enable live worker control.")
+    n = args.workers
+    if not 0 <= n <= limit:
+        raise RuntimeError(f"This fleet supports 0–{limit} concurrent dispatched workers.")
+    settings = {"max_spawn": n}
+    if n:
+        settings["max_in_progress"] = n
+    # The native gateway re-reads these settings on every dispatch tick.
+    write_fleet_config(home, {"kanban": settings}, Path(data["owner"]), Path(data["source"]))
+    print("Dispatch paused; existing workers drain normally." if not n else
+          f"Worker limit set to {n}; existing workers drain or new workers spawn on the next dispatcher tick.",
+          flush=True)
+    return 0
 
 
 def frontend_stdin(stack):
@@ -875,7 +1011,8 @@ def serve_persistent(args, stack, hermes, home, config, env, owner, source, code
     try:
         with os.fdopen(fd, "w") as stream:
             json.dump({"pid": os.getpid(), "hermes": hermes, "owner": str(owner),
-                       "source": str(source), "coder_url": coder_url}, stream)
+                       "source": str(source), "coder_url": coder_url,
+                       "worker_limit": max(1, min(8, coding_slots - 1))}, stream)
         os.replace(tmp, ready)
     finally:
         if os.path.exists(tmp):
@@ -902,13 +1039,23 @@ def run(args, stack):
             elif item.isdecimal() and int(item) < len(devices):
                 selected.append(devices[int(item)])
             else:
-                raise RuntimeError("CUDA_VISIBLE_DEVICES must contain GPU indices or full NVIDIA GPU UUIDs.")
+                raise FleetAllocationError("CUDA_VISIBLE_DEVICES must contain GPU indices or full NVIDIA GPU UUIDs.")
         devices = selected
     count = min(len(devices), 16) if args.gpus is None else args.gpus
     if not 1 <= count <= min(16, len(devices)) or len(set(devices[:count])) != count:
-        raise RuntimeError(f"Requested {count} GPUs, but {len(set(devices))} distinct GPUs are visible "
+        raise FleetAllocationError(f"Requested {count} GPUs, but {len(set(devices))} distinct GPUs are visible "
                            f"({len(devices)} entries); select 1–{min(16, len(set(devices)))} distinct available GPUs. "
                            "Check nvidia-smi and CUDA_VISIBLE_DEVICES.")
+    # Explicit masks retain their device order and approval assignment.
+    # For unmasked known-size fleets, choose GPUs by available memory, not index.
+    if visible is None and (args.model == QWEN4_FLEET_DEFAULT
+                            or args.approval_model == QWEN4_FLEET_DEFAULT
+                            or args.min_free_vram_mib is not None):
+        devices = choose_gpu_allocation(devices, count, args)
+        count = len(devices)
+    else:
+        devices = devices[:count]
+    print(f"Selected {count} GPU(s): {', '.join(devices)}", flush=True)
     if getattr(args, "self_test", False):
         args.self_test_count = count
     shared = count == 1
@@ -917,9 +1064,9 @@ def run(args, stack):
     approval_slots = requested_approval_slots or 1
     batch = getattr(args, "batch", None)
     if shared and args.approval_model != args.model:
-        raise RuntimeError("Single-GPU shared approvals require the same model as coding.")
+        raise FleetAllocationError("Single-GPU shared approvals require the same model as coding.")
     if shared and (approval_context is not None or requested_approval_slots not in (None, 2)):
-        raise RuntimeError("Single-GPU approvals share coding context and use exactly two slots.")
+        raise FleetAllocationError("Single-GPU approvals share coding context and use exactly two slots.")
     if shared:
         print("Single GPU: two inference slots; coding router admits one request at a time, leaving capacity for smart approvals.", flush=True)
     if not 1 <= args.port_base <= 65535 - count:
@@ -987,10 +1134,12 @@ def run(args, stack):
         "approvals": {"mode": "smart"},
         "auxiliary": {"approval": {"provider": "ollama", "model": approval_model,
                                    "base_url": approval_url + "/v1"}},
+        "compression": {"enabled": True, "threshold_tokens": max(8192, args.context * 55 // 100)},
         "checkpoints": {"enabled": False},
     }
-    protect_processes = getattr(args, "protect_processes", False)
-    deny = list(PROCESS_DENY if protect_processes else []) + list(getattr(args, "approval_deny", []))
+    persistent = getattr(args, "fleet_service", False)
+    protect_processes = getattr(args, "protect_processes", False) or persistent
+    deny = list(PERSISTENT_DENY if persistent else PROCESS_DENY if protect_processes else []) + list(getattr(args, "approval_deny", []))
     if deny:
         config["approvals"]["deny"] = list(dict.fromkeys(deny))
     write_fleet_config(home, config, hermes_owner, hermes_source)
@@ -1001,7 +1150,7 @@ def run(args, stack):
     # Keep the helper discoverable without changing the project Python or installing packages.
     env["PATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]), env.get("PATH", "")])
     if protect_processes and not getattr(args, "self_test", False):
-        verify_process_guard(hermes, env)
+        verify_process_guard(hermes, env, persistent=persistent)
     if getattr(args, "fleet_service", False):
         env = fleet_env(home, hermes_owner, hermes_source, coder_url)
         return serve_persistent(args, stack, hermes, home, config, env, hermes_owner,
@@ -1047,6 +1196,7 @@ def main():
         "CLAUDE_LOCAL_STATE", "~/.local/share/pushbutton/claude-local")) / "hermes-fleet-logs")
     parser.add_argument("--tui", action="store_true")
     parser.add_argument("--persistent", action="store_true", help="boot-enabled user service, native Kanban team and independent frontend")
+    parser.add_argument("--workers", type=int, metavar="N", help="change running persistent fleet's native Kanban worker limit; 0 drains and pauses dispatch")
     parser.add_argument("--fleet-service", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--fleet-home", type=Path, help="private persistent fleet directory; defaults to a new saved session")
     parser.add_argument("--resume", metavar="ID", help="resume a saved Hermes conversation (or latest); requires --fleet-home")
@@ -1055,6 +1205,14 @@ def main():
     parser.add_argument("--ollama-no-update", action="store_true",
                         help="reuse a working installed Ollama without checking releases (install if absent)")
     args = parser.parse_args()
+    if args.workers is not None:
+        if args.self_test or args.fleet_service or args.resume or args.tui:
+            parser.error("--workers controls an existing fleet without launching a frontend")
+        try:
+            return set_live_workers(args)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            print(f"hermes-local: {exc}", file=sys.stderr)
+            return 1
     if args.resume and not args.fleet_home and not args.persistent:
         parser.error("--resume requires --fleet-home (or --persistent)")
     if args.self_test and (args.persistent or args.fleet_service):
@@ -1111,6 +1269,9 @@ def main():
         return result
     except KeyboardInterrupt:
         return 130
+    except FleetAllocationError as exc:
+        print(f"hermes-local: {exc}", file=sys.stderr)
+        return 78 if args.fleet_service else 1
     except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"hermes-local: {exc}", file=sys.stderr)
         return 1

@@ -488,6 +488,8 @@ class Handler(BaseHTTPRequestHandler):
                     body, capacity, route["url"], "anthropic",
                     headers={k: v for k, v in self.headers.items() if k.lower() not in HOP_HEADERS},
                     count_only=count_only)
+            except request_budget.ContextBudgetExceeded as exc:
+                return self._json(400, {"type": "error", **exc.error_payload()})
             except request_budget.BudgetError as exc:
                 return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
             if not admission.source.startswith("backend-tokenizer"):
@@ -560,23 +562,28 @@ class Handler(BaseHTTPRequestHandler):
                         capacity.get("safety_tokens", 0), "safety_tokens", zero=True))
                     effective_route.update(context_capacity=context, prompt_reserve=reserve)
                     output = 0 if count_only else request_budget.output_tokens(body, capacity)
-                    if not count_only:
-                        error = request_budget_error(body, prompt_tokens, effective_route)
-                        if error:
-                            raise request_budget.BudgetError(error)
                     limit = min(request_budget.integer(
                         capacity.get("input_tokens", context - output - reserve), "input_tokens"),
                         context - output - reserve)
                     if prompt_tokens > limit:
-                        raise request_budget.BudgetError(
-                            f"request input {prompt_tokens} (backend-tokenizer) exceeds route input budget {limit}; "
-                            "compact/summarize history and oversized tool results or reduce attachments; history was not truncated")
+                        raise request_budget.ContextBudgetExceeded(
+                            prompt_tokens, limit, output, reserve, context, "backend-tokenizer")
+                except request_budget.ContextBudgetExceeded as exc:
+                    return self._json(400, {"type": "error", **exc.error_payload()})
                 except request_budget.BudgetError as exc:
                     return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
             if count_only:
                 return self._json(200, {"input_tokens": prompt_tokens})
             error = request_budget_error(body, prompt_tokens, effective_route)
             if error:
+                # The native route check after count-only is a proven context overflow.
+                output = body["max_tokens"]
+                context = effective_route["context_capacity"]
+                reserve = effective_route["prompt_reserve"]
+                if prompt_tokens > context - output - reserve:
+                    exc = request_budget.ContextBudgetExceeded(
+                        prompt_tokens, context - output - reserve, output, reserve, context, "backend-tokenizer")
+                    return self._json(400, {"type": "error", **exc.error_payload()})
                 return self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": error}})
             admission = request_budget.Admission(
                 prompt_tokens, body["max_tokens"], effective_route["prompt_reserve"],
