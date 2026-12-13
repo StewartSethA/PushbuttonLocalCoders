@@ -496,7 +496,7 @@ def verify_process_guard(hermes, env, persistent=False):
         if result.returncode != 3 or verdict not in ("user-deny", "hardline-deny"):
             raise RuntimeError("Installed Hermes did not confirm the requested process guard "
                                f"({command}: exit {result.returncode}, verdict {verdict}). "
-                               "Update Hermes or omit --protect-processes explicitly.")
+                               "Update Hermes to a version with the verified approval evaluator.")
     print("Process guard verified by Hermes dry-run evaluator; no commands executed.", flush=True)
 
 
@@ -975,51 +975,118 @@ def launch_persistent(args, argv):
     return attach_persistent_frontend(launch, env)
 
 
-def serve_persistent(args, stack, hermes, home, config, env, owner, source, coder_url, workers, coding_slots):
+class ManagedFleetWorker:
+    """A restartable, independently owned Ollama replica."""
+    def __init__(self, worker_args, tuning):
+        self.worker_args = worker_args
+        self.tuning = tuning
+        self.scope = ExitStack()
+        self.process = None
+        self.url = None
+        self.alias = None
+        self.retry_at = 0
+
+    def close(self):
+        self.scope.close()
+        self.process = None
+
+    def start(self):
+        processes = []
+        scope = ExitStack()
+        try:
+            url, alias = start_worker(scope, *self.worker_args, **self.tuning, processes=processes)
+            if len(processes) != 1:
+                raise RuntimeError("Worker did not register exactly one owned daemon.")
+            if self.alias is not None and (url, alias) != (self.url, self.alias):
+                raise RuntimeError("Recovered worker model/endpoint changed; refusing inconsistent inference.")
+        except BaseException:
+            scope.close()
+            raise
+        self.scope = scope
+        self.process = processes[0]
+        self.url, self.alias = url, alias
+        return url, alias
+
+    def recover_if_needed(self, pool):
+        if self.process is not None and self.process.poll() is None:
+            return
+        pool.set_available(self.url, False)
+        if time.monotonic() < self.retry_at:
+            return
+        self.close()
+        print(f"Restarting only failed Ollama replica {self.url}; healthy peers remain available.", flush=True)
+        try:
+            self.start()
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            self.retry_at = time.monotonic() + 30
+            print(f"Replica recovery failed at {self.url}: {exc}; retry in 30 seconds.", file=sys.stderr, flush=True)
+        else:
+            pool.set_available(self.url, True)
+            print(f"Replica restored: {self.url}", flush=True)
+
+
+def serve_persistent(args, stack, hermes, home, config, env, owner, source, coder_url, workers, pool, coding_slots):
     """Keep model workers and exactly one native gateway under service ownership."""
     setup_kanban_team(hermes, home, config, env, owner, source, coding_slots)
-    gateway = subprocess.Popen([hermes, "gateway", "run", "--external-supervisor"],
-                               env=env, stdin=subprocess.DEVNULL)
-    stack.callback(stop, gateway)
     ready = home / ".fleet-ready"
     def clear_ready():
         ready.unlink(missing_ok=True)
     stack.callback(clear_ready)
     clear_ready()
-    def check_children():
-        if gateway.poll() is not None:
-            raise RuntimeError(f"Hermes gateway exited ({gateway.returncode}); restarting fleet.")
-        if any(worker.poll() is not None for worker in workers):
-            raise RuntimeError("An Ollama worker exited; restarting fleet.")
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        check_children()
-        # attach without --start only discovers an already running native gateway.
-        # Its single-use ticket is discarded, not sent to the journal.
+    gateway_scope = ExitStack()
+    stack.callback(gateway_scope.close)
+
+    def recover_workers():
+        for worker in workers:
+            worker.recover_if_needed(pool)
+
+    def start_gateway():
+        gateway_scope.close()
+        gateway = subprocess.Popen([hermes, "gateway", "run", "--external-supervisor"],
+                                   env=env, stdin=subprocess.DEVNULL)
+        gateway_scope.callback(stop, gateway)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if gateway.poll() is not None:
+                raise RuntimeError(f"Hermes gateway exited ({gateway.returncode}) before readiness.")
+            try:
+                probe = subprocess.run([hermes, "gateway", "attach", "--json", "--timeout", "2"],
+                                       env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=10)
+                if probe.returncode == 0:
+                    break
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(1)
+        else:
+            raise RuntimeError("Native Hermes gateway did not become attachable.")
+        fd, tmp = tempfile.mkstemp(prefix=".fleet-ready-", dir=home)
         try:
-            probe = subprocess.run([hermes, "gateway", "attach", "--json", "--timeout", "2"],
-                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, timeout=10)
-            if probe.returncode == 0:
-                break
-        except subprocess.TimeoutExpired:
-            pass
-        time.sleep(1)
-    else:
-        raise RuntimeError("Native Hermes gateway did not become attachable.")
-    fd, tmp = tempfile.mkstemp(prefix=".fleet-ready-", dir=home)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            json.dump({"pid": os.getpid(), "hermes": hermes, "owner": str(owner),
-                       "source": str(source), "coder_url": coder_url,
-                       "worker_limit": max(1, min(8, coding_slots - 1))}, stream)
-        os.replace(tmp, ready)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-    print("Persistent native gateway and model workers ready.", flush=True)
+            with os.fdopen(fd, "w") as stream:
+                json.dump({"pid": os.getpid(), "hermes": hermes, "owner": str(owner),
+                           "source": str(source), "coder_url": coder_url,
+                           "worker_limit": max(1, min(8, coding_slots - 1))}, stream)
+            os.replace(tmp, ready)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        print("Persistent native gateway ready; GPU workers remain independently supervised.", flush=True)
+        return gateway
+
+    gateway = start_gateway()
     while True:
-        check_children()
+        if gateway is None or gateway.poll() is not None:
+            clear_ready()
+            print("Hermes gateway unavailable; recovering it without restarting inference workers.", flush=True)
+            gateway_scope.close()
+            try:
+                gateway = start_gateway()
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+                gateway_scope.close()
+                gateway = None
+                print(f"Gateway recovery failed: {exc}; retry in 15 seconds.", file=sys.stderr, flush=True)
+                time.sleep(15)
+        recover_workers()
         time.sleep(3)
 
 
@@ -1107,11 +1174,16 @@ def run(args, stack):
         model = args.approval_model if reviewer else args.model
         context = (approval_context or args.context) if reviewer else args.context
         tuning = {"batch": batch} if batch is not None and not reviewer else {}
+        worker_args = (gpu, args.port_base + i, model, context, logdir, ollama,
+                       threads, 0 if reviewer else args.mtp,
+                       approval_slots if reviewer else (2 if shared else 1))
         if getattr(args, "fleet_service", False):
-            tuning["processes"] = workers
-        url, served = start_worker(stack, gpu, args.port_base + i, model, context, logdir, ollama,
-                                   threads, 0 if reviewer else args.mtp,
-                                   approval_slots if reviewer else (2 if shared else 1), **tuning)
+            managed = ManagedFleetWorker(worker_args, tuning)
+            stack.callback(managed.close)
+            url, served = managed.start()
+            workers.append(managed)
+        else:
+            url, served = start_worker(stack, *worker_args, **tuning)
         urls.append(url)
         served_models.append(served)
     approval_url = urls[0] if shared else urls.pop()
@@ -1154,7 +1226,7 @@ def run(args, stack):
     if getattr(args, "fleet_service", False):
         env = fleet_env(home, hermes_owner, hermes_source, coder_url)
         return serve_persistent(args, stack, hermes, home, config, env, hermes_owner,
-                                hermes_source, coder_url, workers, len(urls))
+                                hermes_source, coder_url, workers, router.pool, len(urls))
     if getattr(args, "self_test", False):
         from fleet_self_test import run_suite
         return run_suite(args, router.server_port, urls, served_models, approval_url,

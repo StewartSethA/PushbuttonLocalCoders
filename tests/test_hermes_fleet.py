@@ -19,6 +19,39 @@ import hermes_ollama_fleet as fleet
 
 class FleetTest(unittest.TestCase):
 
+    def test_failed_replica_is_removed_until_recovery(self):
+        from coder_local_lb import Pool, NoAvailableReplica
+        from unittest.mock import Mock
+        a, b = {"url": "a"}, {"url": "b"}
+        pool = Pool([a, b], least_busy=True, prefix_affinity=True)
+        worker = fleet.ManagedFleetWorker((), {})
+        worker.url, worker.alias = "a", "same"
+        worker.process = Mock(poll=lambda: 1)
+        def start_failure(*args, **kwargs):
+            raise RuntimeError("temporary failure")
+        with patch.object(fleet, "start_worker", side_effect=start_failure):
+            worker.recover_if_needed(pool)
+            self.assertEqual(pool.available_count(), 1)
+            self.assertIs(pool.next(), b)
+            pool.release(b)
+        worker.retry_at = 0
+        process = Mock(poll=lambda: None)
+        def start_success(stack, *args, **kwargs):
+            kwargs["processes"].append(process)
+            return "a", "same"
+        with patch.object(fleet, "start_worker", side_effect=start_success):
+            worker.recover_if_needed(pool)
+        self.assertIs(worker.process, process)
+        self.assertEqual(pool.available_count(), 2)
+        pool.set_available("a", False)
+        pool.set_available("b", False)
+        with self.assertRaises(NoAvailableReplica):
+            pool.next()
+        pool.set_available("a", True)
+        self.assertIs(pool.next(), a)
+        pool.release(a)
+        worker.close()
+
     def test_gpu_selection_skips_occupied_cards_and_keeps_exact_requested_count(self):
         from types import SimpleNamespace
         cards = ["a", "b", "c", "d"]

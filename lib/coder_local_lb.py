@@ -44,6 +44,10 @@ def prefix_score(a, b):
     return n if n >= 3 else 0
 
 
+class NoAvailableReplica(RuntimeError):
+    pass
+
+
 class Pool:
     def __init__(self, backends: list[dict], least_busy=False, prefix_affinity=False, max_inflight=None):
         if not backends:
@@ -55,6 +59,7 @@ class Pool:
         self._prefix = {} if least_busy and prefix_affinity else None
         self._hits = 0
         self._requests = 0
+        self._unavailable = set()
         self._admission = threading.BoundedSemaphore(max_inflight) if max_inflight else None
 
     def next(self, fingerprint=()) -> dict:
@@ -62,8 +67,13 @@ class Pool:
             self._admission.acquire()
         with self._lock:
             order = [(self._i + j) % len(self.backends) for j in range(len(self.backends))]
+            order = [i for i in order if id(self.backends[i]) not in self._unavailable]
+            if not order:
+                if self._admission is not None:
+                    self._admission.release()
+                raise NoAvailableReplica("No healthy local replica is available.")
             if self._active is not None:
-                minimum = min(self._active.values())
+                minimum = min(self._active[id(self.backends[i])] for i in order)
                 order = [i for i in order if self._active[id(self.backends[i])] == minimum]
             if self._prefix is not None and fingerprint and minimum == 0:
                 def score(i):
@@ -87,13 +97,31 @@ class Pool:
             with self._lock:
                 key = id(backend)
                 if self._prefix is not None:
-                    if success and fingerprint and self._active[key] == 1:
+                    if success and fingerprint and self._active[key] == 1 and key not in self._unavailable:
                         self._prefix[key] = fingerprint
                     else:
                         self._prefix.pop(key, None)
                 self._active[key] -= 1
         if self._admission is not None:
             self._admission.release()
+
+    def set_available(self, url, available):
+        """Stop routing to a recovering replica without disturbing active peers."""
+        with self._lock:
+            for backend in self.backends:
+                if backend["url"] != url:
+                    continue
+                key = id(backend)
+                if available:
+                    self._unavailable.discard(key)
+                else:
+                    self._unavailable.add(key)
+                if self._prefix is not None:
+                    self._prefix.pop(key, None)
+
+    def available_count(self):
+        with self._lock:
+            return len(self.backends) - len(self._unavailable)
 
     def stats(self):
         with self._lock:
@@ -123,7 +151,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path in ("/", "/health", "/health/liveliness"):
-            return self._json(200, {"status": "ok", "replicas": len(self.pool.backends), **self.pool.stats()})
+            available = self.pool.available_count()
+            return self._json(200 if available else 503,
+                              {"status": "ok" if available else "unavailable",
+                               "replicas": len(self.pool.backends), "available_replicas": available,
+                               **self.pool.stats()})
         if path in ("/v1/models", "/models"):
             models = []
             seen = set()
@@ -152,7 +184,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": {"message": f"bad JSON: {exc}"}})
 
         fingerprint = prompt_fingerprint(body) if self.pool._prefix is not None else ()
-        backend = self.pool.next(fingerprint)
+        try:
+            backend = self.pool.next(fingerprint)
+        except NoAvailableReplica as exc:
+            return self._json(503, {"error": {"message": str(exc), "type": "server_error"}})
         success = False
         if backend.get("alias"):
             body["model"] = backend["alias"]
@@ -163,6 +198,7 @@ class Handler(BaseHTTPRequestHandler):
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_HEADERS}
         headers["content-type"] = "application/json"
         headers["content-length"] = str(len(raw))
+        committed = False
         try:
             conn.request("POST", path, body=raw, headers=headers)
             resp = conn.getresponse()
@@ -179,6 +215,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
             self.send_header("x-coder-local-backend", str(backend.get("name", backend["url"])))
             self.end_headers()
+            committed = True
             while True:
                 chunk = resp.read1(65536)
                 if not chunk:
@@ -186,10 +223,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 self.wfile.flush()
             success = 200 <= resp.status < 300
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except BrokenPipeError:
+            self.close_connection = True
         except Exception as exc:
-            if not self.wfile.closed:
+            self.close_connection = True
+            if not committed and not self.wfile.closed:
                 try:
                     self._json(502, {"error": {"message": f"local replica failure: {exc}"}})
                 except Exception:

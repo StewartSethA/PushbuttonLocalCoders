@@ -214,10 +214,13 @@ printed fleet home and run hermes kanban list.
 The launcher prints the exact systemd service name and log/stop commands.
 Enable lingering once if the service must run after logout or start at boot:
 sudo loginctl enable-linger "$USER". To stop and disable it, use the printed
-systemctl --user disable --now command. The service restarts the entire
-fleet after a detected gateway or Ollama daemon exit; in-flight work may
-be interrupted and depends on native Kanban recovery. No 100% uptime or
-automatic recovery from every model hang is promised. Operator-configured
+systemctl --user disable --now command. The persistent supervisor restarts an exited gateway without rebuilding
+the inference fleet. An exited Ollama daemon is removed from coding
+routing until its individual restart and inference probe succeed; healthy
+replicas keep serving. If the main supervisor dies, systemd restarts the
+service. In-flight work on failed processes may be interrupted and depends
+on native Kanban recovery. No 100% uptime or automatic recovery from every
+model hang is promised. Operator-configured
 permissions and smart approvals are retained; blocked cards may need attention.
 A current Hermes version with gateway attach and --external-supervisor is
 required. Do not start a second gateway against this board.
