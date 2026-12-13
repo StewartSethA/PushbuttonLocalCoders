@@ -681,10 +681,17 @@ def persistent_unit(home, argv, cwd, environ):
             "OLLAMA_LOCAL_CUDA_ROOT", "OLLAMA_BUILD_JOBS", "CLAUDE_LOCAL_STATE",
             "CLAUDE_LOCAL_CACHE", "HERMES_HOME", "HERMES_INSTALL_DIR", "PUSHBUTTON_FLEET_STATE_DIR",
             "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "LD_LIBRARY_PATH")
+    # WorkingDirectory is a single path directive, not an ExecStart argument.
+    # systemd treats quotes literally here and rejects a quoted absolute path.
+    working_dir = str(cwd)
+    if (not Path(working_dir).is_absolute() or working_dir != working_dir.rstrip()
+            or working_dir.endswith("\\") or any(c in working_dir for c in ("\n", "\r", "\0"))):
+        raise RuntimeError("Unsupported systemd working directory path.")
+    working_dir = working_dir.replace("%", "%%")
     cmd = [sys.executable, str(Path(__file__).resolve()), *service_arguments(argv, home)]
     lines = ["[Unit]", "Description=Pushbutton persistent Hermes GPU fleet",
              "StartLimitIntervalSec=300", "StartLimitBurst=5", "[Service]", "Type=simple",
-             "WorkingDirectory=" + systemd_quote(cwd),
+             "WorkingDirectory=" + working_dir,
              # ':' disables systemd's $VAR expansion; no shell is involved.
              "ExecStart=:" + " ".join(systemd_quote(a) for a in cmd),
              "Restart=on-failure", "RestartSec=15s", "TimeoutStopSec=120s",
@@ -699,8 +706,13 @@ def launch_persistent(args, argv):
     if not shutil.which("systemctl"):
         raise RuntimeError("--persistent requires Linux systemd --user.")
     def ctl(*parts, check=True):
-        return subprocess.run(["systemctl", "--user", *parts], check=check,
-                              capture_output=True, text=True, timeout=60)
+        result = subprocess.run(["systemctl", "--user", *parts], check=False,
+                                capture_output=True, text=True, timeout=60)
+        if check and result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip() or "No diagnostic returned."
+            raise RuntimeError(f"systemctl --user {' '.join(parts)} failed "
+                               f"(exit {result.returncode}): {detail}")
+        return result
 
     if ctl("show-environment", check=False).returncode:
         raise RuntimeError("No systemd user manager. Start a login session with systemd user services.")

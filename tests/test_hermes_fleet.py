@@ -29,11 +29,26 @@ class FleetTest(unittest.TestCase):
                                     {"PATH": "/bin", "OPENAI_API_KEY": "private-secret"})
         self.assertIn("Restart=on-failure", unit)
         self.assertIn("WantedBy=default.target", unit)
-        self.assertIn("project%%name", unit)
+        self.assertIn("\nWorkingDirectory=/tmp/project%%name\n", unit)
         self.assertNotIn("private-secret", unit)
         self.assertNotIn('"--tui"', unit)
         self.assertNotIn('"--resume"', unit)
         self.assertIn('"--fleet-service"', unit)
+
+    def test_persistent_unit_passes_systemd_verify(self):
+        import shutil
+        verifier = shutil.which("systemd-analyze")
+        if not verifier:
+            self.skipTest("systemd-analyze not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp) / "project with spaces%name"
+            cwd.mkdir()
+            unit = Path(tmp) / "pushbutton-test.service"
+            unit.write_text(fleet.persistent_unit(Path(tmp), ["tiny", "--persistent"],
+                                                  cwd, {"PATH": "/usr/bin:/bin"}))
+            result = subprocess.run([verifier, "verify", str(unit)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_persistent_team_reuses_home_and_caps_workers(self):
         from types import SimpleNamespace
