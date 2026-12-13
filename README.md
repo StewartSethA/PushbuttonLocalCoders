@@ -226,8 +226,11 @@ record the unit/job ID and inspect it before retrying. Interactive turns
 are not automatically replayed after interruption; Kanban owns task recovery.
 
 Use --fleet-home PATH to reuse a previously saved fleet directory rather than
-creating the default persistent one. Reconnect without changing service settings using --persistent --attach
---fleet-home PATH --tui; add --resume latest to resume a chat. This attaches
+creating the default persistent one. Repeating the normal --persistent
+launch attaches automatically if that fleet is running, even if startup
+settings differ (with a warning; the running settings are retained).
+Use --attach to require an existing fleet without starting a new one.
+Add --resume latest to resume a chat. Reconnecting attaches
 to the currently running version, not a hot upgrade of the supervisor.
 From the TUI, ask the director to decompose and dispatch the research
 objective using Kanban rather than transient delegation. To see the board

@@ -925,19 +925,26 @@ def launch_persistent(args, argv):
     unit_dir.mkdir(parents=True, exist_ok=True)
     path = unit_dir / unit
     attach_only = getattr(args, "attach", False)
-    content = None if attach_only else persistent_unit(home, argv, Path.cwd(), os.environ)
     if path.is_symlink():
         raise RuntimeError(f"Refusing symlinked service unit: {path}")
-    if attach_only:
-        state = systemd_service_state(ctl, unit)
-        if not path.is_file() or state.get("ActiveState") not in ("active", "activating", "reloading"):
-            raise RuntimeError(f"No running persistent fleet at {home}; launch it normally first.")
-    elif path.exists() and path.read_text() != content:
-        state = systemd_service_state(ctl, unit)
-        if state.get("ActiveState") in ("active", "activating", "reloading", "deactivating"):
-            raise RuntimeError(f"Fleet running or restarting with different settings. "
-                               f"Reconnect with --persistent --attach --fleet-home {home} --tui, "
-                               f"or stop {unit} before changing its configuration.")
+    state = systemd_service_state(ctl, unit)
+    running = state.get("ActiveState") in ("active", "activating", "reloading")
+    if state.get("ActiveState") == "deactivating":
+        raise RuntimeError(f"Fleet is stopping: {unit}. Wait for it to stop before launching.")
+    if running:
+        if not path.is_file():
+            raise RuntimeError(f"Running fleet has no managed unit file: {path}")
+        if not attach_only:
+            requested = persistent_unit(home, argv, Path.cwd(), os.environ)
+            if path.read_text() != requested:
+                print("Existing persistent fleet has different startup settings; "
+                      "attaching without applying changes. Stop the service before "
+                      "reconfiguring or upgrading its supervisor.", file=sys.stderr, flush=True)
+        attach_only = True
+        print(f"Attaching to existing persistent fleet: {unit}", flush=True)
+    elif attach_only:
+        raise RuntimeError(f"No running persistent fleet at {home}; launch it normally first.")
+    content = None if attach_only else persistent_unit(home, argv, Path.cwd(), os.environ)
     if not attach_only and (not path.exists() or path.read_text() != content):
         fd, tmp = tempfile.mkstemp(prefix=".pushbutton-unit-", dir=unit_dir)
         try:
@@ -1447,7 +1454,7 @@ def main():
     parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get(
         "CLAUDE_LOCAL_STATE", "~/.local/share/pushbutton/claude-local")) / "hermes-fleet-logs")
     parser.add_argument("--tui", action="store_true")
-    parser.add_argument("--persistent", action="store_true", help="boot-enabled user service, native Kanban team and independent frontend")
+    parser.add_argument("--persistent", action="store_true", help="start or attach to a boot-enabled fleet with native Kanban and independent frontend")
     parser.add_argument("--attach", action="store_true", help="reconnect to an existing --persistent fleet without modifying or restarting its service")
     parser.add_argument("--workers", type=int, metavar="N", help="change live worker count and release unused GPUs after draining; 0 pauses research dispatch")
     parser.add_argument("--fleet-service", action="store_true", help=argparse.SUPPRESS)

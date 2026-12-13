@@ -190,6 +190,16 @@ class FleetTest(unittest.TestCase):
                 self.assertTrue(all(c.args[0][2] in ("show", "show-environment")
                                     for c in call.call_args_list))
                 self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui"])
+                # Normal persistent startup must also attach, even with changed settings.
+                args.attach = False
+                args.resume = "latest"
+                call.reset_mock()
+                frontend.reset_mock()
+                self.assertEqual(fleet.launch_persistent(args, ["--persistent", "--gpus", "8"]), 0)
+                self.assertEqual(unit.read_text(), "existing service settings")
+                self.assertTrue(all(c.args[0][2] in ("show", "show-environment")
+                                    for c in call.call_args_list))
+                self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui", "--resume", "latest"])
 
     def test_live_worker_control_pauses_and_restores_without_restart(self):
         from types import SimpleNamespace
