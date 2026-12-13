@@ -164,7 +164,11 @@ Pushbutton-managed Hermes profiles and fleets configure `goals.max_turns: 100000
 for standing `/goal` objectives. This is a continuation-turn budget, not a
 context-window size or a guarantee of uninterrupted execution. Use `/goal status`,
 `/goal pause` and `/goal clear` to inspect or stop a goal. Ordinary agent tool-call
-iteration limits and native Kanban task lifetimes are separate.
+iteration limits and native Kanban task lifetimes are separate. Reattaching
+to an existing fleet also refreshes this saved configuration for the manager
+and existing managed specialist profiles. It does not edit native goal state
+or restart the gateway; an already-loaded goal/controller may still need to
+be resumed or reopened to consume the new configuration.
 
 Run from the project directory (Linux, systemd user manager):
 

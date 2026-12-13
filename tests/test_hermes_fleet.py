@@ -209,6 +209,14 @@ class FleetTest(unittest.TestCase):
             name = "pushbutton-hermes-" + hashlib.sha256(str(home).encode()).hexdigest()[:16] + ".service"
             unit = units / name
             unit.write_text("existing service settings")
+            fleet.write_fleet_config(home, {"goals": {"max_turns": 20, "other": True},
+                                           "kanban": {"max_spawn": 4}})
+            profile = home / "profiles" / "pushbutton-coder"
+            profile.mkdir(parents=True)
+            fleet.write_fleet_config(profile, {"goals": {"max_turns": 20}})
+            unmanaged = home / "profiles" / "custom"
+            unmanaged.mkdir()
+            fleet.write_fleet_config(unmanaged, {"goals": {"max_turns": 42}})
             args = SimpleNamespace(fleet_home=home, attach=True, resume=None, tui=True)
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)}), \
                  patch.object(fleet.shutil, "which", return_value="systemctl"), \
@@ -220,6 +228,11 @@ class FleetTest(unittest.TestCase):
                 self.assertTrue(all(c.args[0][2] in ("show", "show-environment")
                                     for c in call.call_args_list))
                 self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui"])
+                config = json.loads((home / "config.yaml").read_text())
+                self.assertEqual(config["goals"], {"max_turns": 1000000, "other": True})
+                self.assertEqual(config["kanban"]["max_spawn"], 4)
+                self.assertEqual(json.loads((profile / "config.yaml").read_text())["goals"]["max_turns"], 1000000)
+                self.assertEqual(json.loads((unmanaged / "config.yaml").read_text())["goals"]["max_turns"], 42)
                 # Normal persistent startup must also attach, even with changed settings.
                 args.attach = False
                 args.resume = "latest"

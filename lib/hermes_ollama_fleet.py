@@ -963,6 +963,35 @@ def systemd_service_state(ctl, unit):
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
+def refresh_managed_goal_budget(home, owner, source):
+    """Apply the standing-goal default even when attaching to an older service.
+
+    Do not touch the native session store or replace an existing goal.
+    """
+    profiles = home / "profiles"
+    managed = [home]
+    if profiles.is_dir() and not profiles.is_symlink():
+        for role in FLEET_ROLES:
+            profile = profiles / role
+            if profile.is_dir() and not profile.is_symlink():
+                managed.append(profile)
+    changed = 0
+    for directory in managed:
+        path = directory / "config.yaml"
+        if not path.is_file() or path.is_symlink():
+            continue
+        _, config, _ = read_fleet_config(directory, owner, source)
+        goals = config.get("goals", {})
+        if not isinstance(goals, dict):
+            raise RuntimeError(f"Invalid goals configuration in {path}; preserved unchanged.")
+        if goals.get("max_turns") != 1_000_000:
+            write_fleet_config(directory, {"goals": {"max_turns": 1_000_000}}, owner, source)
+            changed += 1
+    if changed:
+        print(f"Updated standing-goal budget to 1000000 in {changed} saved fleet configuration(s). "
+              "Existing goal counters and running gateway state were not modified.", flush=True)
+
+
 def launch_persistent(args, argv):
     """Start a boot-enabled user service, then attach a disposable frontend."""
     ensure_user_systemd()
@@ -1060,6 +1089,7 @@ def launch_persistent(args, argv):
         raise persistent_service_failure(unit, "Fleet not ready (service left running).")
     owner = Path(data["owner"])
     source = Path(data["source"])
+    refresh_managed_goal_budget(home, owner, source)
     env = fleet_env(home, owner, source, data["coder_url"])
     launch = [data["hermes"]] + (["--tui"] if args.tui else [])
     if args.resume:
