@@ -721,6 +721,30 @@ def attach_persistent_frontend(launch, env):
         return subprocess.call(launch, env=env, stdin=tty)
 
 
+def persistent_service_failure(unit, reason):
+    """Show local service diagnostics without requiring another command."""
+    blocks = [reason, f"Service: {unit}"]
+    for cmd in (["systemctl", "--user", "status", unit, "--no-pager", "--full", "--lines=0"],
+                ["journalctl", "--user", "-u", unit, "-n", "50", "--no-pager"]):
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            detail = (result.stdout + "\n" + result.stderr).strip()
+            if detail:
+                blocks.append(detail)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            blocks.append(f"Could not collect {cmd[0]} diagnostics: {exc}")
+    blocks.append(f"Full log: journalctl --user -u {unit} --no-pager")
+    return RuntimeError("\n".join(blocks))
+
+
+def systemd_service_state(ctl, unit):
+    result = ctl("show", unit, "--property=MainPID,ActiveState,SubState,Result", check=False)
+    if result.returncode:
+        raise persistent_service_failure(unit, "Could not inspect persistent fleet state: "
+                                         + (result.stderr.strip() or result.stdout.strip()))
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
 def launch_persistent(args, argv):
     """Start a boot-enabled user service, then attach a disposable frontend."""
     if not shutil.which("systemctl"):
@@ -757,8 +781,10 @@ def launch_persistent(args, argv):
     if path.is_symlink():
         raise RuntimeError(f"Refusing symlinked service unit: {path}")
     if path.exists() and path.read_text() != content:
-        if ctl("is-active", unit, check=False).returncode == 0:
-            raise RuntimeError(f"Fleet already active with different settings. Stop {unit} before changing them.")
+        state = systemd_service_state(ctl, unit)
+        if state.get("ActiveState") in ("active", "activating", "reloading", "deactivating"):
+            raise RuntimeError(f"Fleet running or restarting with different settings. "
+                               f"Stop {unit} before changing them.")
     if not path.exists() or path.read_text() != content:
         fd, tmp = tempfile.mkstemp(prefix=".pushbutton-unit-", dir=unit_dir)
         try:
@@ -769,7 +795,15 @@ def launch_persistent(args, argv):
             if os.path.exists(tmp):
                 os.unlink(tmp)
     ctl("daemon-reload")
-    ctl("enable", "--now", unit)
+    # A deliberate relaunch after a failed start should not inherit the old
+    # restart-rate counter. Never reset or restart a healthy running service.
+    state = systemd_service_state(ctl, unit)
+    if state.get("ActiveState") == "failed":
+        ctl("reset-failed", unit)
+    try:
+        ctl("enable", "--now", unit)
+    except RuntimeError as exc:
+        raise persistent_service_failure(unit, str(exc)) from exc
     print(f"Persistent fleet: {home}\nService: {unit}\n"
           f"Logs: journalctl --user -u {unit} -f\n"
           f"Stop: systemctl --user disable --now {unit}\n"
@@ -780,10 +814,12 @@ def launch_persistent(args, argv):
     ready = home / ".fleet-ready"
     deadline = time.monotonic() + 3600
     while time.monotonic() < deadline:
-        status = ctl("show", unit, "--property=MainPID,ActiveState", check=False)
-        fields = dict(line.split("=", 1) for line in status.stdout.splitlines() if "=" in line)
+        fields = systemd_service_state(ctl, unit)
         if fields.get("ActiveState") in ("failed", "inactive"):
-            raise RuntimeError(f"Fleet service stopped; inspect journalctl --user -u {unit}")
+            raise persistent_service_failure(unit, "Fleet service stopped "
+                                             f"(state={fields.get('ActiveState')}, "
+                                             f"substate={fields.get('SubState')}, "
+                                             f"result={fields.get('Result')}).")
         try:
             data = json.loads(ready.read_text())
             if fields.get("ActiveState") == "active" and str(data["pid"]) == fields.get("MainPID"):
@@ -792,7 +828,7 @@ def launch_persistent(args, argv):
             pass
         time.sleep(2)
     else:
-        raise RuntimeError(f"Fleet not ready; inspect journalctl --user -u {unit} (service left running).")
+        raise persistent_service_failure(unit, "Fleet not ready (service left running).")
     owner = Path(data["owner"])
     source = Path(data["source"])
     env = fleet_env(home, owner, source, data["coder_url"])

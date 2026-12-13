@@ -19,6 +19,28 @@ import hermes_ollama_fleet as fleet
 
 class FleetTest(unittest.TestCase):
 
+    def test_persistent_service_failure_surfaces_journal(self):
+        from types import SimpleNamespace
+        outputs = [
+            SimpleNamespace(stdout="Active: failed (Result: exit-code)", stderr=""),
+            SimpleNamespace(stdout="Insufficient free VRAM on requested GPU", stderr=""),
+        ]
+        with patch.object(fleet.subprocess, "run", side_effect=outputs) as run:
+            error = fleet.persistent_service_failure("pushbutton-test.service", "Fleet stopped")
+            self.assertIn("Insufficient free VRAM", str(error))
+            self.assertIn("Active: failed", str(error))
+            self.assertIn("Fleet stopped", str(error))
+            self.assertEqual(run.call_args_list[1].args[0][:4],
+                             ["journalctl", "--user", "-u", "pushbutton-test.service"])
+
+    def test_systemd_state_includes_restart_result(self):
+        from types import SimpleNamespace
+        def ctl(*args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout="MainPID=0\nActiveState=failed\nSubState=failed\nResult=start-limit-hit\n")
+        state = fleet.systemd_service_state(ctl, "test.service")
+        self.assertEqual(state["Result"], "start-limit-hit")
+        self.assertEqual(state["ActiveState"], "failed")
+
     def test_persistent_frontend_reattaches_installer_stdin(self):
         from unittest.mock import mock_open
         launch = ["hermes", "--tui"]
