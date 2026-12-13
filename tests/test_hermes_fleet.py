@@ -112,17 +112,16 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(state["ActiveState"], "failed")
 
     def test_persistent_frontend_reattaches_installer_stdin(self):
-        from unittest.mock import mock_open
         launch = ["hermes", "--tui"]
         env = {"HERMES_HOME": "/private/fleet"}
-        device = mock_open()
-        with patch.object(fleet.sys.stdin, "isatty", return_value=False), \
-             patch("builtins.open", device), \
-             patch.object(fleet.subprocess, "call", return_value=0) as call:
-            self.assertEqual(fleet.attach_persistent_frontend(launch, env), 0)
-            device.assert_called_once_with("/dev/tty", "rb", buffering=0)
-            call.assert_called_once_with(launch, env=env, stdin=device.return_value.__enter__.return_value)
-            device.return_value.__exit__.assert_called_once()
+        with tempfile.TemporaryFile(mode="w+b") as device:
+            with patch.object(fleet.sys.stdin, "isatty", return_value=False), \
+                 patch("builtins.open", return_value=device) as opened, \
+                 patch.object(fleet.subprocess, "call", return_value=0) as call:
+                self.assertEqual(fleet.attach_persistent_frontend(launch, env), 0)
+                opened.assert_called_once_with("/dev/tty", "rb", buffering=0)
+                call.assert_called_once_with(launch, env=env, stdin=device)
+                self.assertTrue(device.closed)
 
     def test_persistent_frontend_direct_terminal(self):
         with patch.object(fleet.sys.stdin, "isatty", return_value=True), \
