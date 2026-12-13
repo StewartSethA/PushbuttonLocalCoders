@@ -701,6 +701,26 @@ def persistent_unit(home, argv, cwd, environ):
     return "\n".join(lines + ["[Install]", "WantedBy=default.target", ""])
 
 
+def frontend_stdin(stack):
+    """Recover the controlling terminal when curl | bash consumes stdin."""
+    if sys.stdin.isatty():
+        return None
+    try:
+        return stack.enter_context(open("/dev/tty", "rb", buffering=0))
+    except OSError:
+        return None  # genuinely headless callers retain their inherited stdin
+
+
+def attach_persistent_frontend(launch, env):
+    """Attach only the frontend; never stop the separately supervised fleet."""
+    with ExitStack() as stack:
+        tty = frontend_stdin(stack)
+        if tty is None and not sys.stdin.isatty() and "--tui" in launch:
+            raise RuntimeError("No controlling terminal for Hermes TUI. "
+                               "Fleet remains running; rerun hermes-local directly from a terminal (SSH: ssh -t).")
+        return subprocess.call(launch, env=env, stdin=tty)
+
+
 def launch_persistent(args, argv):
     """Start a boot-enabled user service, then attach a disposable frontend."""
     if not shutil.which("systemctl"):
@@ -780,7 +800,7 @@ def launch_persistent(args, argv):
     if args.resume:
         launch += ["--resume", args.resume]
     print("Gateway ready. Exiting this frontend will not stop the fleet.", flush=True)
-    return subprocess.call(launch, env=env)
+    return attach_persistent_frontend(launch, env)
 
 
 def serve_persistent(args, stack, hermes, home, config, env, owner, source, coder_url, workers, coding_slots):
@@ -956,12 +976,7 @@ def run(args, stack):
           f"Saved Hermes state: {home}", flush=True)
     # The curl | bash installer owns stdin until EOF. Reattach the interactive
     # agent to its controlling terminal rather than passing a consumed pipe.
-    tty = None
-    if not sys.stdin.isatty():
-        try:
-            tty = stack.enter_context(open("/dev/tty", "rb", buffering=0))
-        except OSError:
-            pass  # noninteractive automation/tests keep their inherited stdin
+    tty = frontend_stdin(stack)
     launch = [hermes] + (["--tui"] if args.tui else [])
     if getattr(args, "resume", None):
         launch += ["--resume", args.resume]

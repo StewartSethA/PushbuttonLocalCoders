@@ -19,6 +19,33 @@ import hermes_ollama_fleet as fleet
 
 class FleetTest(unittest.TestCase):
 
+    def test_persistent_frontend_reattaches_installer_stdin(self):
+        from unittest.mock import mock_open
+        launch = ["hermes", "--tui"]
+        env = {"HERMES_HOME": "/private/fleet"}
+        device = mock_open()
+        with patch.object(fleet.sys.stdin, "isatty", return_value=False), \
+             patch("builtins.open", device), \
+             patch.object(fleet.subprocess, "call", return_value=0) as call:
+            self.assertEqual(fleet.attach_persistent_frontend(launch, env), 0)
+            device.assert_called_once_with("/dev/tty", "rb", buffering=0)
+            call.assert_called_once_with(launch, env=env, stdin=device.return_value.__enter__.return_value)
+            device.return_value.__exit__.assert_called_once()
+
+    def test_persistent_frontend_direct_terminal(self):
+        with patch.object(fleet.sys.stdin, "isatty", return_value=True), \
+             patch.object(fleet.subprocess, "call", return_value=0) as call:
+            self.assertEqual(fleet.attach_persistent_frontend(["hermes", "--tui"], {}), 0)
+            call.assert_called_once_with(["hermes", "--tui"], env={}, stdin=None)
+
+    def test_persistent_frontend_no_terminal_leaves_service_running(self):
+        with patch.object(fleet.sys.stdin, "isatty", return_value=False), \
+             patch("builtins.open", side_effect=OSError("no terminal")), \
+             patch.object(fleet.subprocess, "call") as call:
+            with self.assertRaisesRegex(RuntimeError, "Fleet remains running"):
+                fleet.attach_persistent_frontend(["hermes", "--tui"], {})
+            call.assert_not_called()
+
     def test_persistent_service_args_and_unit(self):
         home = Path("/tmp/private fleet")
         argv = ["tiny", "--gpus", "8", "--persistent", "--tui", "--fleet-home",
