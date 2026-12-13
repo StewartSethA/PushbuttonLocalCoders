@@ -1,0 +1,27 @@
+name: Request budget regression tests
+on:
+  push:
+    paths:
+      - lib/pushbutton_request_budget.py
+      - lib/pushbutton_capacity_proxy.py
+      - tests/test_request_budget.py
+      - .github/workflows/request-budget-tests.yml
+  pull_request:
+    paths:
+      - lib/pushbutton_request_budget.py
+      - lib/pushbutton_capacity_proxy.py
+      - tests/test_request_budget.py
+      - .github/workflows/request-budget-tests.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  request-budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m unittest discover -s tests -p test_request_budget.py -v
