@@ -278,7 +278,7 @@ def prepare_mtp_model(url, model, tags, depth, batch=None):
     return alias
 
 
-def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mtp=0, slots=1, batch=None):
+def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mtp=0, slots=1, batch=None, processes=None):
     url = f"http://127.0.0.1:{port}"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, OLLAMA_HOST=url,
                OLLAMA_VULKAN="0", GGML_VK_VISIBLE_DEVICES="-1", OLLAMA_SCHED_SPREAD="false",
@@ -305,6 +305,8 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mt
     daemon = subprocess.Popen([ollama, "serve"], env=env, stdout=log, stderr=log,
                               start_new_session=True)
     stack.callback(stop_worker, daemon, token)
+    if processes is not None:
+        processes.append(daemon)
     for _ in range(120):
         if daemon.poll() is not None:
             raise RuntimeError(f"Ollama exited during startup. See {logpath}")
@@ -584,6 +586,238 @@ def write_fleet_config(home, config, hermes_owner=None, hermes_source=None):
             os.unlink(tmp)
 
 
+
+FLEET_ROLES = {
+    "pushbutton-research": "Literature research and source verification. Record primary evidence.",
+    "pushbutton-theory": "Hypotheses, mathematical reasoning and alternative explanations.",
+    "pushbutton-coder": "Implementation, tests and reproducible research software.",
+    "pushbutton-experiments": "Experimental design, execution, metrics and raw results.",
+    "pushbutton-reviewer": "Independent criticism, replication and acceptance review.",
+}
+
+
+def fleet_env(home, owner, source, coder_url=None):
+    env = dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home),
+               OPENAI_API_KEY="pushbutton-local",
+               PUSHBUTTON_HERMES_OWNER_HOME=str(owner),
+               PUSHBUTTON_HERMES_INSTALL_DIR=str(source))
+    # Do not inherit a board/worker/profile pin from an unrelated session.
+    for name in list(env):
+        if name.startswith("HERMES_KANBAN_") and name != "HERMES_KANBAN_HOME":
+            env.pop(name)
+    env.pop("HERMES_PROFILE", None)
+    if coder_url:
+        env["OPENAI_BASE_URL"] = coder_url
+    env["PATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]), env.get("PATH", "")])
+    return env
+
+
+def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
+    """Use the existing fleet root as the director and the native shared board."""
+    def command(*args):
+        subprocess.run([hermes, *args], env=env, stdin=subprocess.DEVNULL,
+                       check=True, timeout=180)
+
+    cap = max(1, min(6, coding_slots - 1))
+    kanban = {"dispatch_in_gateway": True, "auto_decompose": True,
+              "orchestrator_profile": "default", "default_assignee": "pushbutton-coder",
+              "max_in_progress": cap, "max_in_progress_per_profile": 1,
+              "max_spawn": cap, "reconcile_orphans": True}
+    write_fleet_config(home, {"kanban": kanban}, owner, source)
+    for role, description in FLEET_ROLES.items():
+        path = home / "profiles" / role
+        if not path.is_dir():
+            command("profile", "create", role, "--description", description, "--no-alias")
+        if not path.is_dir() or path.is_symlink():
+            raise RuntimeError(f"Native Hermes did not create a local profile at {path}")
+        # Refresh only fleet-owned settings; preserve user memory, skills and persona.
+        worker_config = dict(config, kanban={"dispatch_in_gateway": False})
+        write_fleet_config(path, worker_config, owner, source)
+        soul = path / "SOUL.md"
+        if not soul.exists() or not soul.stat().st_size:
+            soul.write_text(description + "\nUse durable Kanban tasks and preserve evidence on disk.\n")
+    command("tools", "enable", "kanban")
+    command("kanban", "init")
+    print(f"Native Kanban: default director + {len(FLEET_ROLES)} specialists; "
+          f"up to {cap} concurrent dispatched tasks.", flush=True)
+
+
+def systemd_quote(value):
+    """Quote one unit-file argument, escaping systemd specifiers (not shell syntax)."""
+    value = str(value)
+    if any(c in value for c in ("\n", "\r", "\0")):
+        raise RuntimeError("Newline/NUL in persistent service configuration.")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def persistent_home(args):
+    if args.fleet_home is not None:
+        return args.fleet_home.expanduser().absolute()
+    root = Path(os.environ.get("PUSHBUTTON_FLEET_STATE_DIR",
+                               str(Path.home() / ".local/state/pushbutton/hermes-fleets"))).expanduser()
+    return (root / "persistent").absolute()
+
+
+def service_arguments(argv, home):
+    """Remove frontend-only switches; preserve actual fleet configuration."""
+    result = []
+    skip = False
+    for arg in argv:
+        if skip:
+            skip = False
+            continue
+        if arg in ("--fleet-home", "--resume"):
+            skip = True
+            continue
+        if arg.startswith(("--fleet-home=", "--resume=")) or arg in ("--persistent", "--tui"):
+            continue
+        result.append(arg)
+    return result + ["--fleet-home", str(home), "--fleet-service"]
+
+
+def persistent_unit(home, argv, cwd, environ):
+    # Only operational settings are persisted, never arbitrary inherited credentials.
+    keys = ("PATH", "CUDA_VISIBLE_DEVICES", "OLLAMA_MODELS", "OLLAMA_FLEET_INSTALL_DIR",
+            "OLLAMA_LOCAL_CUDA_ROOT", "OLLAMA_BUILD_JOBS", "CLAUDE_LOCAL_STATE",
+            "CLAUDE_LOCAL_CACHE", "HERMES_HOME", "HERMES_INSTALL_DIR", "PUSHBUTTON_FLEET_STATE_DIR",
+            "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "LD_LIBRARY_PATH")
+    cmd = [sys.executable, str(Path(__file__).resolve()), *service_arguments(argv, home)]
+    lines = ["[Unit]", "Description=Pushbutton persistent Hermes GPU fleet",
+             "StartLimitIntervalSec=300", "StartLimitBurst=5", "[Service]", "Type=simple",
+             "WorkingDirectory=" + systemd_quote(cwd),
+             # ':' disables systemd's $VAR expansion; no shell is involved.
+             "ExecStart=:" + " ".join(systemd_quote(a) for a in cmd),
+             "Restart=on-failure", "RestartSec=15s", "TimeoutStopSec=120s",
+             "KillMode=control-group", "UMask=0077"]
+    lines.extend("Environment=" + systemd_quote(k + "=" + environ[k])
+                 for k in keys if k in environ)
+    return "\n".join(lines + ["[Install]", "WantedBy=default.target", ""])
+
+
+def launch_persistent(args, argv):
+    """Start a boot-enabled user service, then attach a disposable frontend."""
+    if not shutil.which("systemctl"):
+        raise RuntimeError("--persistent requires Linux systemd --user.")
+    def ctl(*parts, check=True):
+        return subprocess.run(["systemctl", "--user", *parts], check=check,
+                              capture_output=True, text=True, timeout=60)
+
+    if ctl("show-environment", check=False).returncode:
+        raise RuntimeError("No systemd user manager. Start a login session with systemd user services.")
+    home = persistent_home(args)
+    if args.resume and not (home / ".pushbutton-fleet").is_file():
+        raise RuntimeError(f"No saved fleet at {home}; cannot resume.")
+    if home.is_symlink():
+        raise RuntimeError("Fleet home must not be a symlink.")
+    # Validate/create the same state directory, without holding the lock across service startup.
+    if not (home / ".pushbutton-fleet").is_file():
+        from types import SimpleNamespace
+        with ExitStack() as stack:
+            fleet_session_home(SimpleNamespace(fleet_home=home), stack)
+    if home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o077:
+        raise RuntimeError(f"Fleet home must be owned by this user and private (0700): {home}")
+
+    unit = "pushbutton-hermes-" + hashlib.sha256(str(home).encode()).hexdigest()[:16] + ".service"
+    unit_dir = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "systemd/user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    path = unit_dir / unit
+    content = persistent_unit(home, argv, Path.cwd(), os.environ)
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing symlinked service unit: {path}")
+    if path.exists() and path.read_text() != content:
+        if ctl("is-active", unit, check=False).returncode == 0:
+            raise RuntimeError(f"Fleet already active with different settings. Stop {unit} before changing them.")
+    if not path.exists() or path.read_text() != content:
+        fd, tmp = tempfile.mkstemp(prefix=".pushbutton-unit-", dir=unit_dir)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                stream.write(content)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    ctl("daemon-reload")
+    ctl("enable", "--now", unit)
+    print(f"Persistent fleet: {home}\nService: {unit}\n"
+          f"Logs: journalctl --user -u {unit} -f\n"
+          f"Stop: systemctl --user disable --now {unit}\n"
+          "For logout/reboot operation ensure user lingering is enabled: "
+          'sudo loginctl enable-linger "$USER"', flush=True)
+
+    # A PID-tagged ready record is produced only after native gateway discovery.
+    ready = home / ".fleet-ready"
+    deadline = time.monotonic() + 3600
+    while time.monotonic() < deadline:
+        status = ctl("show", unit, "--property=MainPID,ActiveState", check=False)
+        fields = dict(line.split("=", 1) for line in status.stdout.splitlines() if "=" in line)
+        if fields.get("ActiveState") in ("failed", "inactive"):
+            raise RuntimeError(f"Fleet service stopped; inspect journalctl --user -u {unit}")
+        try:
+            data = json.loads(ready.read_text())
+            if fields.get("ActiveState") == "active" and str(data["pid"]) == fields.get("MainPID"):
+                break
+        except (OSError, ValueError, KeyError):
+            pass
+        time.sleep(2)
+    else:
+        raise RuntimeError(f"Fleet not ready; inspect journalctl --user -u {unit} (service left running).")
+    owner = Path(data["owner"])
+    source = Path(data["source"])
+    env = fleet_env(home, owner, source, data["coder_url"])
+    launch = [data["hermes"]] + (["--tui"] if args.tui else [])
+    if args.resume:
+        launch += ["--resume", args.resume]
+    print("Gateway ready. Exiting this frontend will not stop the fleet.", flush=True)
+    return subprocess.call(launch, env=env)
+
+
+def serve_persistent(args, stack, hermes, home, config, env, owner, source, coder_url, workers, coding_slots):
+    """Keep model workers and exactly one native gateway under service ownership."""
+    setup_kanban_team(hermes, home, config, env, owner, source, coding_slots)
+    gateway = subprocess.Popen([hermes, "gateway", "run", "--external-supervisor"],
+                               env=env, stdin=subprocess.DEVNULL)
+    stack.callback(stop, gateway)
+    ready = home / ".fleet-ready"
+    def clear_ready():
+        ready.unlink(missing_ok=True)
+    stack.callback(clear_ready)
+    clear_ready()
+    def check_children():
+        if gateway.poll() is not None:
+            raise RuntimeError(f"Hermes gateway exited ({gateway.returncode}); restarting fleet.")
+        if any(worker.poll() is not None for worker in workers):
+            raise RuntimeError("An Ollama worker exited; restarting fleet.")
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        check_children()
+        # attach without --start only discovers an already running native gateway.
+        # Its single-use ticket is discarded, not sent to the journal.
+        try:
+            probe = subprocess.run([hermes, "gateway", "attach", "--json", "--timeout", "2"],
+                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=10)
+            if probe.returncode == 0:
+                break
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(1)
+    else:
+        raise RuntimeError("Native Hermes gateway did not become attachable.")
+    fd, tmp = tempfile.mkstemp(prefix=".fleet-ready-", dir=home)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"pid": os.getpid(), "hermes": hermes, "owner": str(owner),
+                       "source": str(source), "coder_url": coder_url}, stream)
+        os.replace(tmp, ready)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    print("Persistent native gateway and model workers ready.", flush=True)
+    while True:
+        check_children()
+        time.sleep(3)
+
+
 def run(args, stack):
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("A working NVIDIA driver and nvidia-smi are required before starting the fleet.")
@@ -650,11 +884,14 @@ def run(args, stack):
         ollama = ensure_ollama(no_update=args.ollama_no_update)
     urls = []
     served_models = []
+    workers = []
     for i, gpu in enumerate(devices[:count]):
         reviewer = not shared and i == count - 1
         model = args.approval_model if reviewer else args.model
         context = (approval_context or args.context) if reviewer else args.context
         tuning = {"batch": batch} if batch is not None and not reviewer else {}
+        if getattr(args, "fleet_service", False):
+            tuning["processes"] = workers
         url, served = start_worker(stack, gpu, args.port_base + i, model, context, logdir, ollama,
                                    threads, 0 if reviewer else args.mtp,
                                    approval_slots if reviewer else (2 if shared else 1), **tuning)
@@ -695,6 +932,10 @@ def run(args, stack):
     env["PATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]), env.get("PATH", "")])
     if protect_processes and not getattr(args, "self_test", False):
         verify_process_guard(hermes, env)
+    if getattr(args, "fleet_service", False):
+        env = fleet_env(home, hermes_owner, hermes_source, coder_url)
+        return serve_persistent(args, stack, hermes, home, config, env, hermes_owner,
+                                hermes_source, coder_url, workers, len(urls))
     if getattr(args, "self_test", False):
         from fleet_self_test import run_suite
         return run_suite(args, router.server_port, urls, served_models, approval_url,
@@ -740,6 +981,8 @@ def main():
     parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get(
         "CLAUDE_LOCAL_STATE", "~/.local/share/pushbutton/claude-local")) / "hermes-fleet-logs")
     parser.add_argument("--tui", action="store_true")
+    parser.add_argument("--persistent", action="store_true", help="boot-enabled user service, native Kanban team and independent frontend")
+    parser.add_argument("--fleet-service", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--fleet-home", type=Path, help="private persistent fleet directory; defaults to a new saved session")
     parser.add_argument("--resume", metavar="ID", help="resume a saved Hermes conversation (or latest); requires --fleet-home")
     parser.add_argument("--self-test", action="store_true", help="run automated tests instead of an interactive session; then tear down")
@@ -747,8 +990,12 @@ def main():
     parser.add_argument("--ollama-no-update", action="store_true",
                         help="reuse a working installed Ollama without checking releases (install if absent)")
     args = parser.parse_args()
-    if args.resume and not args.fleet_home:
-        parser.error("--resume requires --fleet-home")
+    if args.resume and not args.fleet_home and not args.persistent:
+        parser.error("--resume requires --fleet-home (or --persistent)")
+    if args.self_test and (args.persistent or args.fleet_service):
+        parser.error("--self-test cannot run a persistent service")
+    if args.fleet_service and (args.persistent or args.tui or args.resume or not args.fleet_home):
+        parser.error("invalid internal fleet service invocation")
     if args.self_test and (args.resume or args.fleet_home):
         parser.error("--self-test uses disposable state; cannot specify --resume or --fleet-home")
     if args.context != "auto":
@@ -781,6 +1028,8 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGHUP, interrupted)
     try:
+        if args.persistent:
+            return launch_persistent(args, sys.argv[1:])
         with ExitStack() as stack:
             try:
                 result = run(args, stack)

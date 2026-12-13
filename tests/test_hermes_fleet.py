@@ -18,6 +18,49 @@ import hermes_ollama_fleet as fleet
 
 
 class FleetTest(unittest.TestCase):
+
+    def test_persistent_service_args_and_unit(self):
+        home = Path("/tmp/private fleet")
+        argv = ["tiny", "--gpus", "8", "--persistent", "--tui", "--fleet-home",
+                str(home), "--resume", "latest"]
+        self.assertEqual(fleet.service_arguments(argv, home),
+                         ["tiny", "--gpus", "8", "--fleet-home", str(home), "--fleet-service"])
+        unit = fleet.persistent_unit(home, argv, Path("/tmp/project%name"),
+                                    {"PATH": "/bin", "OPENAI_API_KEY": "private-secret"})
+        self.assertIn("Restart=on-failure", unit)
+        self.assertIn("WantedBy=default.target", unit)
+        self.assertIn("project%%name", unit)
+        self.assertNotIn("private-secret", unit)
+        self.assertNotIn('"--tui"', unit)
+        self.assertNotIn('"--resume"', unit)
+        self.assertIn('"--fleet-service"', unit)
+
+    def test_persistent_team_reuses_home_and_caps_workers(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env = fleet.fleet_env(home, home, home / "install", "http://127.0.0.1:19288/v1")
+            def fake_run(argv, **kwargs):
+                if argv[1:3] == ["profile", "create"]:
+                    (home / "profiles" / argv[3]).mkdir(parents=True)
+                return SimpleNamespace(returncode=0)
+            config = {"model": {"default": "tiny", "base_url": "http://127.0.0.1:19288/v1"},
+                      "approvals": {"mode": "smart"}}
+            with patch.object(fleet.subprocess, "run", side_effect=fake_run) as run:
+                fleet.setup_kanban_team("hermes", home, config, env, home, home, 7)
+                self.assertEqual(len(list((home / "profiles").iterdir())), 5)
+                manager = json.loads((home / "config.yaml").read_text())
+                self.assertEqual(manager["kanban"]["max_in_progress"], 6)
+                self.assertEqual(manager["kanban"]["orchestrator_profile"], "default")
+                worker = home / "profiles/pushbutton-reviewer"
+                soul = worker / "SOUL.md"
+                soul.write_text("custom persona")
+                fleet.setup_kanban_team("hermes", home, config, env, home, home, 3)
+                self.assertEqual(soul.read_text(), "custom persona")
+                self.assertEqual(json.loads((home / "config.yaml").read_text())["kanban"]["max_in_progress"], 2)
+                self.assertFalse(json.loads((worker / "config.yaml").read_text())["kanban"]["dispatch_in_gateway"])
+                self.assertEqual(sum(c.args[0][1:3] == ["profile", "create"] for c in run.call_args_list), 5)
+
     def test_qwen4_alias_and_explicit_tags(self):
         self.assertEqual(fleet.resolve_fleet_model("qwen4"), "fabricaai/qwen4-unsloth:ud-iq3_s-q8")
         self.assertEqual(fleet.resolve_fleet_model("fabricaai/qwen4-gsq:iq3_s-bf16"), "fabricaai/qwen4-gsq:iq3_s-bf16")

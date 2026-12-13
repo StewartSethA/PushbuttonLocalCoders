@@ -151,12 +151,49 @@ after the workers. Choose another range with `--port-base`.
 
 For independent dedicated approvals, use `--approval-slots 2 --approval-context 65536` to test two classifier requests in parallel (separate from coding context). Single-GPU mode shares the coding context and exactly two slots. Optional `--batch 1024` or `--batch 2048` sets the Qwen4 prefill batch/ubatch in a derived local manifest and checks runner flags; larger batches can use more GPU memory. Benchmark with `python3 lib/hermes_fleet_bench.py --gpus 16 --prefill-records 1000` while idle, comparing equal workloads. Run `python3 lib/ollama_capability_probe.py --router-port 19296 --tools` or append `--vision` for a vision model. `--worker-port 19280 --long-context 1048576` checks a near-million-token synthetic prompt against a worker already launched at that context; it reports actual prompt tokens and retrieves two boundary keys. This is an opt-in stress test, not a claim of hardware capacity. Neither the tool round trip nor overlap probes certify classifier verdict quality. Optional `--protect-processes` adds conservative `pkill`/`killall` deny globs and requires the installed Hermes `approvals test` dry-run evaluator to confirm both blocks before starting the session. Use repeated `--approval-deny GLOB` for additional operator policy. These string-based rules may overblock harmless text and do not constitute a sandbox; normal smart approvals remain active.
 
-The fleet session uses a private temporary `HERMES_HOME` with filesystem
-checkpoints disabled. Session history can contain file contents while running.
-Exiting the launcher normally removes this home and stops its workers. An
-uncatchable kill or machine crash can leave state behind. Ollama model weights
-and per-port daemon logs persist. Use `--log-dir DIR` to choose the log location.
+The fleet uses a private saved `HERMES_HOME` with filesystem checkpoints disabled.
+Session history may contain file contents; it is retained on normal exit. Without
+`--persistent`, exiting the launcher stops its model workers and router. Ollama
+model weights and per-port daemon logs persist. Use `--log-dir DIR` to choose the log location.
 Project edits persist in the working directory. Pass `--tui` for the Hermes TUI.
+
+
+### Persistent autonomous Hermes research teams
+
+Run from the project directory (Linux, systemd user manager):
+
+```bash
+hermes-local --ollama-fleet qwen4 --gpus 8 --persistent --tui
+```
+
+This enables a per-fleet systemd user service, reuses a stable private fleet
+home (default ~/.local/state/pushbutton/hermes-fleets/persistent), starts the
+GPU router and native Hermes gateway, and initializes Kanban. The existing
+fleet root is the director; five specialist profiles handle literature,
+theory, implementation, experiments and independent review. They use the
+same local inference router and dedicated smart-approval GPU. Dispatch is
+bounded by available coding slots (one reserved for interactive work where
+possible, up to six dispatched tasks). The UI can exit independently.
+
+Use --fleet-home PATH to reuse a previously saved fleet directory rather than
+creating the default persistent one. Re-run the same command from the same
+project and environment to reconnect; add --resume latest to resume a chat.
+From the TUI, ask the director to decompose and dispatch the research
+objective using Kanban rather than transient delegation. To see the board
+from a separate shell, set both HERMES_HOME and HERMES_KANBAN_HOME to the
+printed fleet home and run hermes kanban list.
+
+The launcher prints the exact systemd service name and log/stop commands.
+Enable lingering once if the service must run after logout or start at boot:
+sudo loginctl enable-linger "$USER". To stop and disable it, use the printed
+systemctl --user disable --now command. The service restarts the entire
+fleet after a detected gateway or Ollama daemon exit; in-flight work may
+be interrupted and depends on native Kanban recovery. No 100% uptime or
+automatic recovery from every model hang is promised. Operator-configured
+permissions and smart approvals are retained; blocked cards may need attention.
+A current Hermes version with gateway attach and --external-supervisor is
+required. Do not start a second gateway against this board.
+
 
 ## Data Storage
 
