@@ -737,6 +737,7 @@ home = Path(os.environ["HERMES_HOME"])
 config = json.loads((home / "config.yaml").read_text())
 assert config["delegation"]["max_concurrent_children"] == 14
 assert config["model"]["context_length"] == config["model"]["ollama_num_ctx"] == 65536
+assert config["goals"]["max_turns"] == 1000000
 assert config["checkpoints"]["enabled"] is False
 def query(url):
     return json.load(urlopen(url + "/chat/completions", data=b"{}"))["gpu"]

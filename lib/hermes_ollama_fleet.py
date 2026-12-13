@@ -1385,6 +1385,7 @@ def run(args, stack):
         "approvals": {"mode": "smart"},
         "auxiliary": {"approval": {"provider": "ollama", "model": approval_model,
                                    "base_url": approval_url + "/v1"}},
+        "goals": {"max_turns": 1_000_000},
         "compression": {"enabled": True, "threshold_tokens": max(8192, args.context * 55 // 100)},
         "checkpoints": {"enabled": False},
     }

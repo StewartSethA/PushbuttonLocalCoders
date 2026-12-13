@@ -368,6 +368,7 @@ wait
         self.assertIn("config set model.context_length 7000", (self.root / "capture").read_text())
         self.assertLess(self.capacity["compact_trigger"], self.capacity["client_context"])
         self.assertLess(self.capacity["client_context"], self.capacity["context"])
+        self.assertIn("config set goals.max_turns 1000000", (self.root / "capture").read_text())
         self.assertIn("config set compression.enabled true", (self.root / "capture").read_text())
         self.assertIn("config set compression.threshold_tokens 4500", (self.root / "capture").read_text())
         self.assertIn("config set model.provider custom:pushbutton", (self.root / "capture").read_text())

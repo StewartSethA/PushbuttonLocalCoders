@@ -470,6 +470,7 @@ PY
     hermes -p "$name" config set providers.pushbutton.extra_body.max_tokens "$output_tokens" >/dev/null
     hermes -p "$name" config set "providers.pushbutton.models.$model_id.context_length" "$client_context" >/dev/null
     hermes -p "$name" config set model.context_length "$client_context" >/dev/null
+    hermes -p "$name" config set goals.max_turns 1000000 >/dev/null
     hermes -p "$name" config set compression.enabled true >/dev/null
     hermes -p "$name" config set compression.threshold_tokens "$compact_trigger" >/dev/null
     hermes -p "$name" config set terminal.cwd . >/dev/null

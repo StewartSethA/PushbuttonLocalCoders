@@ -160,6 +160,12 @@ Project edits persist in the working directory. Pass `--tui` for the Hermes TUI.
 
 ### Persistent autonomous Hermes research teams
 
+Pushbutton-managed Hermes profiles and fleets configure `goals.max_turns: 1000000`
+for standing `/goal` objectives. This is a continuation-turn budget, not a
+context-window size or a guarantee of uninterrupted execution. Use `/goal status`,
+`/goal pause` and `/goal clear` to inspect or stop a goal. Ordinary agent tool-call
+iteration limits and native Kanban task lifetimes are separate.
+
 Run from the project directory (Linux, systemd user manager):
 
 ```bash
