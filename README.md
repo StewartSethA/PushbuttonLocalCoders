@@ -193,10 +193,12 @@ retired replicas with the same context/model and inference readiness probe.
 If another process uses a retired GPU, restoration waits and retries;
 it never kills other jobs. Watch the service log and nvidia-smi for actual
 completion; --workers reports the requested target, not completed loading
-or unloading. A full service startup still validates the requested GPU
-allocation before starting; if an external job holds a previously retired
-GPU, free it or start with a smaller allocation. The cap is at most eight,
-depends on available coding GPUs, and persists across service restarts.
+or unloading. The first startup validates the requested full allocation,
+then stores GPU identities and context. Restarting an unchanged fleet
+loads only the retained replicas; retired GPUs may remain occupied by
+other experiments. Changing model, GPU count, mask or physical context
+requests a new allocation. The cap is at most eight, depends on available
+coding GPUs, and persists across service restarts.
 Profiles and task history are retained. Retire named specialists by stopping new
 assignments and reassigning queued tasks using native Kanban, not deleting
 profiles. For a running task, use the native reclaim operation only after

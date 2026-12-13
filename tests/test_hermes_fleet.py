@@ -120,6 +120,23 @@ class FleetTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "No other process will be stopped"):
                 worker.restore_preflight()
 
+    def test_saved_allocation_preserves_gpu_identity_and_context(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            args = SimpleNamespace(gpus=8, model="tiny", context="auto")
+            signature = fleet.allocation_signature(args, None)
+            gpus = [f"GPU-{i}" for i in range(8)]
+            fleet.save_allocation(home, signature, gpus, 262144)
+            self.assertEqual(fleet.saved_allocation(home, signature, gpus[::-1]), (gpus, 262144))
+            self.assertEqual(fleet.retained_gpu_count(7, 0), 1)
+            self.assertEqual(fleet.retained_gpu_count(7, 4), 5)
+            self.assertEqual(fleet.retained_gpu_count(1, 6), 1)
+            with self.assertRaises(fleet.FleetAllocationError):
+                fleet.saved_allocation(home, signature, gpus[:-1])
+            args.gpus = 4
+            self.assertIsNone(fleet.saved_allocation(home, fleet.allocation_signature(args, None), gpus))
+
     def test_desired_worker_count_follows_native_caps(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

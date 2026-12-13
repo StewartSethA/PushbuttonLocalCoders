@@ -359,6 +359,7 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mt
     # Ctrl-C is handled by the launcher, which owns orderly worker teardown.
     daemon = subprocess.Popen([ollama, "serve"], env=env, stdout=log, stderr=log,
                               start_new_session=True)
+    daemon.pushbutton_worker_token = token
     stack.callback(stop_worker, daemon, token)
     if processes is not None:
         processes.append(daemon)
@@ -1005,7 +1006,15 @@ class ManagedFleetWorker:
         self.retiring = False
 
     def close(self):
+        process = self.process
         self.scope.close()
+        if process is not None:
+            token = getattr(process, "pushbutton_worker_token", None)
+            if isinstance(token, str) and (process.poll() is None or owned_worker_group(process.pid, token)):
+                # Retry only the process group whose unique marker we own.
+                stop_worker(process, token)
+                if process.poll() is None or owned_worker_group(process.pid, token):
+                    raise RuntimeError(f"Owned replica {self.url} has not stopped; VRAM release is unconfirmed.")
         self.process = None
 
     def start(self):
@@ -1031,10 +1040,15 @@ class ManagedFleetWorker:
         if not self.retiring:
             self.retiring = True
             print(f"Draining replica {self.url} before releasing its GPU.", flush=True)
-        if self.process is not None and pool.inflight(self.url) == 0:
-            self.close()
-            self.retry_at = 0
-            print(f"Retired replica {self.url}; its owned Ollama processes have stopped.", flush=True)
+        if self.process is not None and pool.inflight(self.url) == 0 and time.monotonic() >= self.retry_at:
+            try:
+                self.close()
+            except (OSError, RuntimeError) as exc:
+                self.retry_at = time.monotonic() + 30
+                print(f"Replica retirement incomplete: {exc}; retry in 30 seconds.", file=sys.stderr, flush=True)
+            else:
+                self.retry_at = 0
+                print(f"Retired replica {self.url}; its owned Ollama processes have stopped.", flush=True)
 
     def restore_preflight(self):
         """Recheck the retired GPU: another job may now legitimately own its memory."""
@@ -1061,9 +1075,9 @@ class ManagedFleetWorker:
         pool.set_available(self.url, False)
         if time.monotonic() < self.retry_at:
             return
-        self.close()
         print(f"Restarting only failed Ollama replica {self.url}; healthy peers remain available.", flush=True)
         try:
+            self.close()
             self.restore_preflight()
             self.start()
         except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
@@ -1090,7 +1104,7 @@ def desired_worker_count(home, owner, source, limit):
 
 def reconcile_elastic_workers(workers, pool, coding_slots, desired):
     """Keep one coding/manager replica plus N research replicas, and approvals."""
-    keep = min(coding_slots, max(1, desired + 1))
+    keep = retained_gpu_count(coding_slots, desired)
     # First remove every surplus replica from routing, even if an earlier
     # replica is still draining. No new inference will extend the drain.
     for worker in workers[keep:coding_slots]:
@@ -1179,6 +1193,49 @@ def serve_persistent(args, stack, hermes, home, config, env, owner, source, code
         time.sleep(3)
 
 
+def allocation_signature(args, visible):
+    keys = ("gpus", "model", "approval_model", "context", "mtp", "batch",
+            "approval_context", "approval_slots", "port_base", "min_free_vram_mib")
+    return {**{k: getattr(args, k, None) for k in keys}, "visible": visible}
+
+
+def saved_allocation(home, signature, devices):
+    path = home / ".fleet-allocation.json"
+    if not path.exists():
+        return None
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing symlinked fleet allocation: {path}")
+    try:
+        data = json.loads(path.read_text())
+        if data["request"] != signature:
+            return None
+        selected, context = data["devices"], data["context"]
+        if (not isinstance(selected, list) or not 1 <= len(selected) <= 16
+                or len(set(selected)) != len(selected) or not all(gpu in devices for gpu in selected)
+                or (signature["gpus"] is not None and len(selected) != signature["gpus"])
+                or type(context) is not int or context < 64000):
+            raise ValueError("saved GPUs/context do not match the visible allocation")
+        return selected, context
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        raise FleetAllocationError(f"Cannot restore saved GPU allocation {path}: {exc}. "
+                                   "Choose a new GPU count or mask explicitly.") from exc
+
+
+def save_allocation(home, signature, devices, context):
+    fd, tmp = tempfile.mkstemp(prefix=".allocation-", dir=home)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"request": signature, "devices": devices, "context": context}, stream)
+        os.replace(tmp, home / ".fleet-allocation.json")
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def retained_gpu_count(coding_slots, desired):
+    return min(coding_slots, max(1, desired + 1))
+
+
 def run(args, stack):
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("A working NVIDIA driver and nvidia-smi are required before starting the fleet.")
@@ -1197,6 +1254,12 @@ def run(args, stack):
             else:
                 raise FleetAllocationError("CUDA_VISIBLE_DEVICES must contain GPU indices or full NVIDIA GPU UUIDs.")
         devices = selected
+    persistent = getattr(args, "fleet_service", False)
+    hermes_owner = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
+    hermes_source = Path(os.environ.get("HERMES_INSTALL_DIR", str(hermes_owner / "hermes-agent"))).expanduser()
+    home = fleet_session_home(args, stack) if persistent else None
+    signature = allocation_signature(args, visible)
+    saved_plan = saved_allocation(home, signature, devices) if persistent else None
     count = min(len(devices), 16) if args.gpus is None else args.gpus
     if not 1 <= count <= min(16, len(devices)) or len(set(devices[:count])) != count:
         raise FleetAllocationError(f"Requested {count} GPUs, but {len(set(devices))} distinct GPUs are visible "
@@ -1204,7 +1267,11 @@ def run(args, stack):
                            "Check nvidia-smi and CUDA_VISIBLE_DEVICES.")
     # Explicit masks retain their device order and approval assignment.
     # For unmasked known-size fleets, choose GPUs by available memory, not index.
-    if visible is None and (args.model == QWEN4_FLEET_DEFAULT
+    if saved_plan is not None:
+        devices, args.context = saved_plan
+        count = len(devices)
+        print("Restoring saved GPU identities and physical context.", flush=True)
+    elif visible is None and (args.model == QWEN4_FLEET_DEFAULT
                             or args.approval_model == QWEN4_FLEET_DEFAULT
                             or args.min_free_vram_mib is not None):
         devices = choose_gpu_allocation(devices, count, args)
@@ -1227,7 +1294,18 @@ def run(args, stack):
         print("Single GPU: two inference slots; coding router admits one request at a time, leaving capacity for smart approvals.", flush=True)
     if not 1 <= args.port_base <= 65535 - count:
         raise RuntimeError("Invalid port range or context length.")
-    args.context = gpu_memory_preflight(devices[:count], args.model, args.approval_model,
+    coding_slots = count if shared else count - 1
+    keep = coding_slots
+    if persistent:
+        limit = max(1, min(8, coding_slots - 1))
+        keep = retained_gpu_count(coding_slots, desired_worker_count(home, hermes_owner, hermes_source, limit))
+    # First launch verifies the whole requested allocation. Subsequent
+    # service starts only need the still-retained GPUs; retired GPUs may
+    # legitimately be occupied by other experiments.
+    preflight_devices = devices[:count]
+    if saved_plan is not None and not shared:
+        preflight_devices = devices[:keep] + devices[coding_slots:]
+    args.context = gpu_memory_preflight(preflight_devices, args.model, args.approval_model,
                          args.context, args.min_free_vram_mib, args.mtp, approval_context, approval_slots)
     threads = args.threads or thread_budget(count)
     print(f"CPU threads per runner: {threads}; MTP draft depth: {args.mtp} (coding workers only).", flush=True)
@@ -1243,10 +1321,9 @@ def run(args, stack):
     print(f"Permissions OK: UID {os.geteuid()}, {count} visible NVIDIA GPUs; "
           f"writable models={models}, logs={logdir}.", flush=True)
     # Capture install ownership before replacing HERMES_HOME with session state.
-    hermes_owner = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
-    hermes_source = Path(os.environ.get("HERMES_INSTALL_DIR", str(hermes_owner / "hermes-agent"))).expanduser()
     hermes = ensure_hermes()
-    home = fleet_session_home(args, stack)
+    if home is None:
+        home = fleet_session_home(args, stack)
     # Fail before provisioning or loading any Ollama worker; keep the home locked.
     read_fleet_config(home, hermes_owner, hermes_source)
     arches = legacy_gpu_arches(devices[:count])
@@ -1269,7 +1346,16 @@ def run(args, stack):
         if getattr(args, "fleet_service", False):
             managed = ManagedFleetWorker(worker_args, tuning)
             stack.callback(managed.close)
-            url, served = managed.start()
+            if not reviewer and i >= keep:
+                # Coding replicas share the model store and tuning alias.
+                # The retained first replica has already validated that alias.
+                url = f"http://127.0.0.1:{args.port_base + i}"
+                served = served_models[0]
+                managed.url, managed.alias = url, served
+                managed.retiring = True
+                print(f"Leaving retired GPU {gpu} unloaded.", flush=True)
+            else:
+                url, served = managed.start()
             workers.append(managed)
         else:
             url, served = start_worker(stack, *worker_args, **tuning)
@@ -1282,6 +1368,10 @@ def run(args, stack):
     router.pool = Pool([{"model": args.model, "alias": served, "url": url, "context_length": args.context}
                         for url, served in zip(urls, served_models)], least_busy=True, prefix_affinity=True,
                        max_inflight=1 if shared else None)
+    if persistent:
+        for worker in workers[keep:coding_slots]:
+            router.pool.set_available(worker.url, False)
+        save_allocation(home, signature, devices[:count], args.context)
     router.verbose = False
     threading.Thread(target=router.serve_forever, daemon=True).start()
     stack.callback(router.shutdown)
