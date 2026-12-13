@@ -21,6 +21,14 @@ while (($#)); do
         *) break;;
     esac
 done
+# Catch accidental pasting of a second installer after --resume, before
+# printing any stdout that an unintended downstream bash could interpret.
+for arg in "$@"; do
+    case "$arg" in
+        *raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/*/install-hermes-local.sh)
+            die "Two installer commands were concatenated. Clear your shell input and run one command only.";;
+    esac
+done
 if ((SELECT)) && [[ ! -t 0 || ! -t 1 ]]; then
     die "run --select in an interactive terminal, or supply a MODEL without --select. Piped installs without arguments only install and print help."
 fi

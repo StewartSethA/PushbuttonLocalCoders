@@ -160,6 +160,12 @@ Project edits persist in the working directory. Pass `--tui` for the Hermes TUI.
 
 ### Persistent autonomous Hermes research teams
 
+On older hosts the CUDA host compiler defaults to private GCC 12 when the
+system compiler is unsuitable. `PUSHBUTTON_HOST_GCC=11|12|13|14` explicitly
+selects a supported major. Hermes CUDA builds default to at most four
+parallel jobs, further limited by available host memory, and retry once
+serially on failure. `PUSHBUTTON_BUILD_JOBS=1` requests a serial build.
+
 Pushbutton-managed Hermes profiles and fleets configure `goals.max_turns: 1000000`
 for standing `/goal` objectives. This is a continuation-turn budget, not a
 context-window size or a guarantee of uninterrupted execution. Use `/goal status`,

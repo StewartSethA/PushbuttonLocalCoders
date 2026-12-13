@@ -273,7 +273,7 @@ PY
 }
 
 ensure_llamacpp() {
-    local kind arches src build repo ref qwen4 ninja
+    local kind arches src build repo ref qwen4 ninja jobs
     kind="$(build_kind)"; arches="$(inventory_arches)"; [[ -n "$arches" ]] || arches=native
     qwen4="$(python3 - "$PLAN_FILE" <<'PY'
 import json,sys
@@ -292,6 +292,8 @@ PY
     # A separate cache avoids replacing a binary used by other local sessions.
     if [[ "$qwen4" == 1 ]]; then
         build="$build-qwen4"
+        # Separate compiler caches prevent CMake from reusing a failed GCC14 build.
+        [[ -z "${PUSHBUTTON_HOSTCC_KEY:-}" ]] || build="$build-$PUSHBUTTON_HOSTCC_KEY"
     fi
     LLAMA_SERVER="$build/bin/llama-server"
     if [[ -x "$LLAMA_SERVER" && "${CLAUDE_LOCAL_REBUILD:-0}" != 1 ]] && \
@@ -317,9 +319,43 @@ PY
     fi
     local -a cmake_args=(-DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON -DGGML_CUDA_PEER_MAX_BATCH_SIZE=8192 -DLLAMA_OPENSSL=ON -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=$arches")
     [[ -n "${CUDA_ROOT:-}" ]] && cmake_args+=("-DCMAKE_CUDA_COMPILER=$CUDA_ROOT/bin/nvcc" "-DCUDAToolkit_ROOT=$CUDA_ROOT")
+    if [[ -n "${PUSHBUTTON_HOSTCC_KEY:-}" ]]; then
+        cmake_args+=("-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX" "-DCMAKE_CUDA_HOST_COMPILER=$CXX")
+    fi
     say "Building CUDA llama.cpp for SM: $arches"
     cmake -S "$src" -B "$build" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "${cmake_args[@]}"
-    cmake --build "$build" --target llama-server -j"$(nproc)"
+    jobs="$(python3 - <<'PY'
+import os
+from pathlib import Path
+override = os.environ.get("PUSHBUTTON_BUILD_JOBS")
+if override is not None:
+    n = int(override)
+    if n < 1:
+        raise ValueError("PUSHBUTTON_BUILD_JOBS must be positive")
+    print(n)
+else:
+    available = 0
+    try:
+        available = int(next(l.split()[1] for l in Path("/proc/meminfo").read_text().splitlines()
+                             if l.startswith("MemAvailable:"))) * 1024
+        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if limit != "max":
+            available = min(available, max(0, int(limit) - int(Path("/sys/fs/cgroup/memory.current").read_text())))
+    except (OSError, ValueError, StopIteration):
+        pass
+    cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    print(max(1, min(4, cpu, (available - 2 * 2**30) // (3 * 2**30))))
+PY
+)" || die "Invalid build job count"
+    say "CUDA build parallelism: $jobs"
+    if ! cmake --build "$build" --target llama-server -j"$jobs"; then
+        if (( jobs == 1 )); then
+            die "CUDA compiler build failed; inspect the compiler error above."
+        fi
+        warn "Parallel CUDA compilation failed; retrying with one job."
+        cmake --build "$build" --target llama-server -j1 ||
+            die "CUDA compiler build failed even with one job. Check host compiler, RAM and hardware stability."
+    fi
     [[ -x "$LLAMA_SERVER" ]] || die "CUDA llama-server build failed"
     if [[ "$qwen4" == 1 ]]; then
         git -C "$src" rev-parse HEAD > "$build/.pushbutton-qwen4-tokenizer"

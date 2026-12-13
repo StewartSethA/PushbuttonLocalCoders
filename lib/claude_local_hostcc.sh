@@ -40,47 +40,53 @@ claude_local_use_hostcc() {
 
 claude_local_prepare_hostcc() {
     local state="${CLAUDE_LOCAL_STATE:-$HOME/.local/share/pushbutton/claude-local}"
-    local cc cxx major hostprefix mm
+    local cc cxx major hostprefix mm preferred="${PUSHBUTTON_HOST_GCC:-12}" max_major=14 nvcc_version
+    [[ "$preferred" =~ ^(11|12|13|14)$ ]] || { echo "PUSHBUTTON_HOST_GCC must be 11–14" >&2; return 1; }
+    nvcc_version="$(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9]*\.[0-9]*\).*/\1/p' | tail -1 || true)"
+    case "$nvcc_version" in 12.0|12.1|12.2|12.3) max_major=12;; 12.4|12.5|12.6|12.7) max_major=13;; esac
+    if (( preferred > max_major )); then
+        echo "Requested GCC $preferred exceeds the conservative host compiler range for CUDA $nvcc_version." >&2; return 1
+    fi
 
     # Respect an explicitly selected complete C/C++ toolchain when it is both
     # modern enough for current dependencies and accepted by CUDA 12.x.
     cc="${CC:-$(command -v gcc 2>/dev/null || true)}"
     cxx="${CXX:-$(command -v g++ 2>/dev/null || true)}"
-    if [[ -n "$cc" && -n "$cxx" ]] && claude_local_use_hostcc "$cc" "$cxx"; then
+    major="$(claude_local_hostcc_major "$cc" 2>/dev/null || true)"
+    if [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 11 && major <= max_major )) &&
+       { [[ -z "${PUSHBUTTON_HOST_GCC:-}" ]] || [[ "$major" == "$preferred" ]]; } && \
+       [[ -n "$cxx" ]] && claude_local_use_hostcc "$cc" "$cxx"; then
+        export PUSHBUTTON_HOSTCC_KEY="gcc$major"
         return 0
     fi
 
     if [[ -n "$cc" ]]; then
         major="$(claude_local_hostcc_major "$cc" 2>/dev/null || true)"
         if [[ "$major" =~ ^[0-9]+$ ]] && (( major < 11 )); then
-            echo "[claude-local] GCC $major is too old for a reliable current llama.cpp/BoringSSL build; selecting GCC 14 privately." >&2
+            echo "[claude-local] GCC $major is too old for a reliable current llama.cpp/BoringSSL build; selecting a compatible compiler privately." >&2
         elif [[ "$major" =~ ^[0-9]+$ ]] && (( major > 14 )); then
-            echo "[claude-local] GCC $major is newer than the CUDA 12.x supported host range; selecting GCC 14 privately." >&2
+            echo "[claude-local] GCC $major is newer than the CUDA 12.x supported host range; selecting a compatible compiler privately." >&2
         fi
     fi
 
-    # Prefer a distro-provided GCC 14 without changing alternatives or system
-    # defaults.  Unlike the old logic, use it for ordinary C/C++ too, not only nvcc.
-    if command -v gcc-14 >/dev/null 2>&1 && command -v g++-14 >/dev/null 2>&1; then
-        cc="$(command -v gcc-14)"; cxx="$(command -v g++-14)"
+    # Prefer a stable GCC 12 toolchain on older hosts, without changing system
+    # defaults. An explicit PUSHBUTTON_HOST_GCC selects a different major.
+    if command -v "gcc-$preferred" >/dev/null 2>&1 && command -v "g++-$preferred" >/dev/null 2>&1; then
+        cc="$(command -v "gcc-$preferred")"; cxx="$(command -v "g++-$preferred")"
         claude_local_use_hostcc "$cc" "$cxx" || return 1
-        echo "[claude-local] Using GCC 14 for llama.cpp and CUDA host compilation: $CC" >&2
+        export PUSHBUTTON_HOSTCC_KEY="gcc$preferred"
+        echo "[claude-local] Using GCC $preferred for llama.cpp and CUDA host compilation: $CC" >&2
         return 0
     fi
 
-    # Keep a private compiler independent of the host's APT state.
-    hostprefix="$state/gcc-14"
+    hostprefix="$state/gcc-$preferred"
     if [[ ! -x "$hostprefix/bin/gcc" || ! -x "$hostprefix/bin/g++" ]]; then
         mm="$(claude_local_bootstrap_micromamba "$state")" || return 1
-        echo "[claude-local] Installing private GCC 14 compiler (system compiler unchanged)..." >&2
+        echo "[claude-local] Installing private GCC $preferred compiler (system compiler unchanged)..." >&2
         MAMBA_ROOT_PREFIX="$state/micromamba-root" "$mm" create -y -p "$hostprefix" \
-          -c conda-forge "gcc=14" "gxx=14"
+          -c conda-forge "gcc=$preferred" "gxx=$preferred" || return 1
     fi
-
-    [[ -x "$hostprefix/bin/gcc" && -x "$hostprefix/bin/g++" ]] || {
-        echo "[claude-local] private GCC 14 installation did not provide gcc/g++" >&2
-        return 1
-    }
     claude_local_use_hostcc "$hostprefix/bin/gcc" "$hostprefix/bin/g++" || return 1
-    echo "[claude-local] Using private GCC 14 for llama.cpp and CUDA host compilation: $CC" >&2
+    export PUSHBUTTON_HOSTCC_KEY="gcc$preferred"
+    echo "[claude-local] Using private GCC $preferred for llama.cpp and CUDA host compilation: $CC" >&2
 }

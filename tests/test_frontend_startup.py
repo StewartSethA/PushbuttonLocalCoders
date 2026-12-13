@@ -91,7 +91,10 @@ CAPTURE="$STATE_DIR/capture"
         self.run_functions("hermes-local", ["build_kind", "find_working_ninja", "ensure_llamacpp"], """
 inventory_arches(){ echo 86; }
 say(){ :; }
+warn(){ :; }
 die(){ echo "$*" >&2; exit 1; }
+unset PUSHBUTTON_HOSTCC_KEY
+export PUSHBUTTON_BUILD_JOBS=2
 src="$STATE_DIR/llama.cpp"
 mkdir -p "$STATE_DIR/broken" "$STATE_DIR/working"
 printf '#!/bin/sh\\nexit 1\\n' > "$STATE_DIR/broken/ninja"
@@ -110,6 +113,7 @@ git(){
 cmake(){
   if [[ "$1" == --build ]]; then
     mkdir -p "$2/bin"; touch "$2/bin/llama-server"; chmod +x "$2/bin/llama-server"
+    [[ "$*" == *"-j2"* ]] || return 1
     echo build >> "$CAPTURE"
   else
     [[ "$*" == *"-DCMAKE_MAKE_PROGRAM=$STATE_DIR/working/ninja"* ]] || return 1
