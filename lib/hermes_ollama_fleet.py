@@ -466,40 +466,118 @@ def fleet_session_home(args, stack):
     return home
 
 
-def write_fleet_config(home, config):
+# The bootstrap Python may not have YAML support. Hermes already ships ruamel.yaml.
+# Decode in a subprocess so the selected Hermes venv and its dependencies remain
+# isolated from the launcher. Reject values which cannot survive a JSON rewrite.
+_YAML_TO_JSON = """
+import json, sys
+from ruamel.yaml import YAML
+
+def check_keys(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise ValueError("non-string mapping key")
+            check_keys(child)
+    elif isinstance(value, list):
+        for child in value:
+            check_keys(child)
+
+yaml = YAML(typ="safe")
+yaml.allow_duplicate_keys = False
+data = yaml.load(sys.stdin.read())
+check_keys(data)
+print(json.dumps(data, allow_nan=False))
+"""
+
+
+def decode_fleet_yaml(original, hermes_owner, hermes_source):
+    from importlib.util import find_spec
+    try:
+        available = find_spec("ruamel.yaml") is not None
+    except (ImportError, ValueError):
+        available = False
+    if available:
+        python, env = sys.executable, dict(os.environ)
+    else:
+        from hermes_runtime_python import select_runtime
+        python, env = select_runtime(hermes_source, hermes_owner, os.environ)
+    try:
+        result = subprocess.run([python, "-c", _YAML_TO_JSON], input=original,
+                                capture_output=True, text=True, env=env, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Timed out parsing saved YAML configuration.") from exc
+    if result.returncode:
+        # Parser diagnostics may contain configuration secrets.
+        raise RuntimeError("Cannot safely parse saved YAML as JSON-compatible data.")
+    return json.loads(result.stdout)
+
+
+def read_fleet_config(home, hermes_owner=None, hermes_source=None):
+    """Read and validate saved settings without modifying fleet state."""
+    path = home / "config.yaml"
+    if not path.exists():
+        return None, {}, "json"
+    original = path.read_bytes().decode("utf-8")
+    fmt = "json"
+    try:
+        old = json.loads(original)
+    except ValueError:
+        fmt = "yaml"
+        owner = hermes_owner or Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
+        source = hermes_source or Path(os.environ.get("HERMES_INSTALL_DIR", str(owner / "hermes-agent"))).expanduser()
+        try:
+            old = decode_fleet_yaml(original, owner, source)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RuntimeError(f"Invalid or unsupported fleet YAML: {path}. "
+                               f"Preserved unchanged. {exc}") from exc
+    if not isinstance(old, dict):
+        raise RuntimeError(f"Invalid fleet config (expected mapping): {path}")
+    previous_deny = old.get("approvals", {}).get("deny", []) if isinstance(old.get("approvals"), dict) else []
+    if not isinstance(previous_deny, list) or not all(isinstance(x, str) for x in previous_deny):
+        raise RuntimeError(f"Invalid saved approval deny rules: {path}")
+    # Also reject non-finite values accepted by Python's permissive JSON decoder.
+    try:
+        json.dumps(old, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(f"Invalid fleet config: {path}. Preserved unchanged.") from exc
+    return original, old, fmt
+
+
+def write_fleet_config(home, config, hermes_owner=None, hermes_source=None):
     """Preserve unrelated settings and existing deny rules on a resumed fleet."""
     path = home / "config.yaml"
-    if path.exists():
-        original = path.read_text()
-        try:
-            old = json.loads(original)
-        except ValueError as exc:
-            raise RuntimeError(f"Existing fleet config is not JSON: {path}. "
-                               "Preserved unchanged; use a fresh --fleet-home or convert it to JSON before resuming.") from exc
-        if not isinstance(old, dict):
-            raise RuntimeError(f"Invalid fleet config: {path}")
-        def merge(previous, current):
-            result = dict(previous)
-            for key, value in current.items():
-                if isinstance(value, dict) and isinstance(previous.get(key), dict):
-                    result[key] = merge(previous[key], value)
-                else:
-                    result[key] = value
-            return result
-        previous_deny = old.get("approvals", {}).get("deny", []) if isinstance(old.get("approvals"), dict) else []
-        if not isinstance(previous_deny, list) or not all(isinstance(x, str) for x in previous_deny):
-            raise RuntimeError(f"Invalid saved approval deny rules: {path}")
-        config = merge(old, config)
-        if previous_deny:
-            config["approvals"]["deny"] = list(dict.fromkeys(previous_deny + config["approvals"].get("deny", [])))
-        if json.loads(original) == config:
-            return
-        backup = home / ("config.before-resume-" + uuid.uuid4().hex + ".json")
-        backup.write_text(original)
+    original, old, fmt = read_fleet_config(home, hermes_owner, hermes_source)
+
+    def merge(previous, current):
+        result = dict(previous)
+        for key, value in current.items():
+            if isinstance(value, dict) and isinstance(previous.get(key), dict):
+                result[key] = merge(previous[key], value)
+            else:
+                result[key] = value
+        return result
+
+    previous_deny = old.get("approvals", {}).get("deny", []) if isinstance(old.get("approvals"), dict) else []
+    config = merge(old, config)
+    if previous_deny:
+        approvals = dict(config.get("approvals", {}))
+        approvals["deny"] = list(dict.fromkeys(previous_deny + approvals.get("deny", [])))
+        config["approvals"] = approvals
+    if original is not None and old == config:
+        return
+    # Serialize before touching disk. JSON is valid YAML; retain the original
+    # bytes (including comments) in a private backup with the correct suffix.
+    serialized = json.dumps(config, indent=2, allow_nan=False) + "\n"
+    if original is not None:
+        backup = home / ("config.before-resume-" + uuid.uuid4().hex + "." + fmt)
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(original.encode("utf-8"))
     fd, tmp = tempfile.mkstemp(prefix=".config-", dir=home)
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(config, f, indent=2)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(serialized)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -561,13 +639,15 @@ def run(args, stack):
     hermes_owner = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
     hermes_source = Path(os.environ.get("HERMES_INSTALL_DIR", str(hermes_owner / "hermes-agent"))).expanduser()
     hermes = ensure_hermes()
+    home = fleet_session_home(args, stack)
+    # Fail before provisioning or loading any Ollama worker; keep the home locked.
+    read_fleet_config(home, hermes_owner, hermes_source)
     arches = legacy_gpu_arches(devices[:count])
     if arches:
         print("Pre-550 NVIDIA driver detected; selecting a private CUDA-compatible source build.", flush=True)
         ollama = ensure_legacy_ollama(arches, no_update=args.ollama_no_update)
     else:
         ollama = ensure_ollama(no_update=args.ollama_no_update)
-    home = fleet_session_home(args, stack)
     urls = []
     served_models = []
     for i, gpu in enumerate(devices[:count]):
@@ -606,7 +686,7 @@ def run(args, stack):
     deny = list(PROCESS_DENY if protect_processes else []) + list(getattr(args, "approval_deny", []))
     if deny:
         config["approvals"]["deny"] = list(dict.fromkeys(deny))
-    write_fleet_config(home, config)
+    write_fleet_config(home, config, hermes_owner, hermes_source)
     env = dict(os.environ, HERMES_HOME=str(home), OPENAI_API_KEY="pushbutton-local",
                OPENAI_BASE_URL=coder_url,
                PUSHBUTTON_HERMES_OWNER_HOME=str(hermes_owner),

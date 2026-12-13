@@ -316,6 +316,81 @@ class FleetTest(unittest.TestCase):
             self.assertEqual(config["model"]["base_url"],"new")
             self.assertEqual(len(list(home.glob("config.before-resume-*.json"))),1)
 
+
+    def test_resume_native_yaml_preserves_state_and_backup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            path = home / "config.yaml"
+            original = b"# native Hermes config\r\nmodel:\r\n  base_url: old\r\n  custom_setting: true\r\napprovals:\r\n  deny: [keep]\r\nmemory:\r\n  enabled: true\r\n"
+            path.write_bytes(original)
+            (home / "scratch.txt").write_text("keep")
+            # No-op must not reformat even a native YAML file.
+            fleet.write_fleet_config(home, {"model": {"base_url": "old"}})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(list(home.glob("config.before-resume-*")))
+            update = {"model": {"base_url": "new"}, "approvals": {"mode": "smart", "deny": ["new", "keep"]}}
+            fleet.write_fleet_config(home, update)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["model"], {"base_url": "new", "custom_setting": True})
+            self.assertEqual(saved["approvals"]["deny"], ["keep", "new"])
+            self.assertTrue(saved["memory"]["enabled"])
+            self.assertEqual((home / "scratch.txt").read_text(), "keep")
+            backups = list(home.glob("config.before-resume-*.yaml"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), original)
+            self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+            fleet.write_fleet_config(home, update)
+            self.assertEqual(len(list(home.glob("config.before-resume-*"))), 1)
+
+    def test_invalid_native_yaml_is_not_changed(self):
+        for original in ("model: [broken", "- not a mapping", "model: one\nmodel: two\n",
+                         "approvals:\n  deny: not-a-list\n", "custom:\n  1: value\n"):
+            with self.subTest(original=original), tempfile.TemporaryDirectory() as temp:
+                home = Path(temp)
+                path = home / "config.yaml"
+                path.write_text(original)
+                with self.assertRaises(RuntimeError):
+                    fleet.write_fleet_config(home, {"model": {"base_url": "new"}})
+                self.assertEqual(path.read_text(), original)
+                self.assertFalse(list(home.glob("config.before-resume-*")))
+
+    def test_native_yaml_uses_hermes_runtime_if_bootstrap_lacks_dependency(self):
+        with patch("importlib.util.find_spec", return_value=None), \
+             patch("hermes_runtime_python.select_runtime", return_value=(sys.executable, dict(os.environ))) as select:
+            owner = Path("/example/hermes")
+            source = owner / "hermes-agent"
+            self.assertEqual(fleet.decode_fleet_yaml("model:\n  default: local\n", owner, source),
+                             {"model": {"default": "local"}})
+            select.assert_called_once_with(source, owner, os.environ)
+
+    def test_invalid_config_fails_before_ollama_provisioning(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home = root / "fleet"
+            home.mkdir(mode=0o700)
+            (home / ".pushbutton-fleet").write_text("saved")
+            path = home / "config.yaml"
+            path.write_text("model: [broken")
+            args = SimpleNamespace(gpus=1, port_base=32000, model="tiny", approval_model="tiny",
+                context=65536, min_free_vram_mib=None, mtp=0, threads=1,
+                log_dir=root, fleet_home=home, ollama_no_update=True, tui=False)
+            with patch.object(fleet.shutil, "which", return_value="present"), \
+                 patch.object(fleet.subprocess, "check_output", return_value="GPU-a\n"), \
+                 patch.object(fleet, "gpu_memory_preflight", return_value=65536), \
+                 patch.object(fleet, "lock_ports"), patch.object(fleet, "check_ports"), \
+                 patch.object(fleet, "ensure_hermes", return_value="hermes"), \
+                 patch.object(fleet, "legacy_gpu_arches") as arches, \
+                 patch.object(fleet, "ensure_ollama") as ollama, \
+                 patch.object(fleet, "start_worker") as worker, \
+                 patch.dict(os.environ, {"OLLAMA_MODELS": str(root)}), ExitStack() as stack:
+                with self.assertRaisesRegex(RuntimeError, "Invalid or unsupported fleet YAML"):
+                    fleet.run(args, stack)
+                arches.assert_not_called()
+                ollama.assert_not_called()
+                worker.assert_not_called()
+                self.assertEqual(path.read_text(), "model: [broken")
+
     def test_sixteen_gpu_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
