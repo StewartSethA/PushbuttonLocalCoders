@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -812,6 +813,75 @@ def persistent_unit(home, argv, cwd, environ):
     return "\n".join(lines + ["[Install]", "WantedBy=default.target", ""])
 
 
+def own_systemd_runtime():
+    """Only use the canonical, private runtime directory of this Unix user."""
+    runtime = Path("/run/user") / str(os.getuid())
+    try:
+        info = runtime.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        sockets = []
+        for name in ("bus", "systemd/private"):
+            candidate = runtime / name
+            try:
+                meta = candidate.lstat()
+                if stat.S_ISSOCK(meta.st_mode) and meta.st_uid == os.getuid():
+                    sockets.append(name)
+            except OSError:
+                pass
+        return (runtime, "bus" in sockets) if sockets else None
+    except OSError:
+        return None
+
+
+def ensure_user_systemd():
+    """Recover user-manager connectivity in SSH/tmux without starting privileged services."""
+    if not shutil.which("systemctl"):
+        raise RuntimeError("--persistent requires Linux systemd --user.")
+
+    def probe(env):
+        try:
+            return subprocess.run(["systemctl", "--user", "show-environment"],
+                                  env=env, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, str(exc)
+
+    def outcome(result):
+        if isinstance(result, tuple):
+            return False, result[1]
+        return result.returncode == 0, (result.stderr.strip() or result.stdout.strip())
+
+    original = dict(os.environ)
+    ok, detail = outcome(probe(original))
+    if ok:
+        return
+    runtime = own_systemd_runtime()
+    if runtime is not None:
+        directory, has_bus = runtime
+        fixed = dict(original, XDG_RUNTIME_DIR=str(directory))
+        fixed.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        if has_bus:
+            fixed["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(directory / "bus")
+        ok, retry_detail = outcome(probe(fixed))
+        if ok:
+            # Carry the verified environment through subsequent systemctl calls,
+            # diagnostics and the interactive frontend, not into persisted units.
+            for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                if key in fixed:
+                    os.environ[key] = fixed[key]
+                else:
+                    os.environ.pop(key, None)
+            print(f"Recovered systemd user manager via {directory}.", flush=True)
+            return
+        detail = retry_detail or detail
+    raise RuntimeError("Cannot reach systemd user manager: " + (detail or "no diagnostic returned")
+                       + f"\nExpected runtime directory: /run/user/{os.getuid()}"
+                       + "\nIf permitted, run: sudo loginctl enable-linger \"$USER\""
+                       + "\nThen reconnect via SSH or retry the launcher. "
+                       "If this host does not provide systemd user services, ask its administrator. "
+                       "No fleet was started or stopped.")
+
+
 def set_live_workers(args):
     """Adjust native hot-reloaded Kanban limits without restarting processes."""
     home = persistent_home(args)
@@ -819,6 +889,7 @@ def set_live_workers(args):
         raise RuntimeError(f"Not a saved fleet: {home}")
     if home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o077:
         raise RuntimeError(f"Fleet home must be private and owned by this user: {home}")
+    ensure_user_systemd()
     unit = "pushbutton-hermes-" + hashlib.sha256(str(home).encode()).hexdigest()[:16] + ".service"
     status = subprocess.run(["systemctl", "--user", "show", unit,
                              "--property=MainPID,ActiveState"], capture_output=True,
@@ -894,8 +965,7 @@ def systemd_service_state(ctl, unit):
 
 def launch_persistent(args, argv):
     """Start a boot-enabled user service, then attach a disposable frontend."""
-    if not shutil.which("systemctl"):
-        raise RuntimeError("--persistent requires Linux systemd --user.")
+    ensure_user_systemd()
     def ctl(*parts, check=True):
         result = subprocess.run(["systemctl", "--user", *parts], check=False,
                                 capture_output=True, text=True, timeout=60)
@@ -905,8 +975,6 @@ def launch_persistent(args, argv):
                                f"(exit {result.returncode}): {detail}")
         return result
 
-    if ctl("show-environment", check=False).returncode:
-        raise RuntimeError("No systemd user manager. Start a login session with systemd user services.")
     home = persistent_home(args)
     if args.resume and not (home / ".pushbutton-fleet").is_file():
         raise RuntimeError(f"No saved fleet at {home}; cannot resume.")

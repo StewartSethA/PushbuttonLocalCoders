@@ -248,6 +248,12 @@ service. In-flight work on failed processes may be interrupted and depends
 on native Kanban recovery. No 100% uptime or automatic recovery from every
 model hang is promised. Operator-configured
 permissions and smart approvals are retained; blocked cards may need attention.
+SSH/tmux shells with missing or stale user-manager environment are retried
+against the current user's private /run/user/UID sockets. If no user manager
+is available, the launcher reports the real systemctl diagnostic. On hosts
+where permitted, run sudo loginctl enable-linger "$USER" once and reconnect
+or retry. The launcher never elevates privileges or creates a fake user bus.
+
 A current Hermes version with gateway attach and --external-supervisor is
 required. Do not start a second gateway against this board.
 

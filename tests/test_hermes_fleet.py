@@ -163,6 +163,36 @@ class FleetTest(unittest.TestCase):
             args.gpus = None
             self.assertEqual(fleet.choose_gpu_allocation(cards, 4, args), ["b", "c"])
 
+    def test_user_manager_recovers_stale_ssh_environment(self):
+        from types import SimpleNamespace
+        runtime = Path("/run/user") / str(os.getuid())
+        failure = SimpleNamespace(returncode=1, stderr="Failed to connect to bus", stdout="")
+        success = SimpleNamespace(returncode=0, stderr="", stdout="")
+        for has_bus in (True, False):
+            with self.subTest(has_bus=has_bus), \
+                 patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/stale", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/stale/bus"}), \
+                 patch.object(fleet.shutil, "which", return_value="/usr/bin/systemctl"), \
+                 patch.object(fleet, "own_systemd_runtime", return_value=(runtime, has_bus)), \
+                 patch.object(fleet.subprocess, "run", side_effect=[failure, success]) as run:
+                fleet.ensure_user_systemd()
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["XDG_RUNTIME_DIR"], str(runtime))
+                self.assertEqual(os.environ["XDG_RUNTIME_DIR"], str(runtime))
+                expected = "unix:path=" + str(runtime / "bus") if has_bus else None
+                self.assertEqual(env.get("DBUS_SESSION_BUS_ADDRESS"), expected)
+                self.assertEqual(os.environ.get("DBUS_SESSION_BUS_ADDRESS"), expected)
+
+    def test_user_manager_failure_preserves_original_diagnostic(self):
+        from types import SimpleNamespace
+        failure = SimpleNamespace(returncode=1, stderr="No medium found", stdout="")
+        with patch.object(fleet.shutil, "which", return_value="/usr/bin/systemctl"), \
+             patch.object(fleet, "own_systemd_runtime", return_value=None), \
+             patch.object(fleet.subprocess, "run", return_value=failure) as run:
+            with self.assertRaisesRegex(RuntimeError, "No medium found"):
+                fleet.ensure_user_systemd()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["systemctl", "--user", "show-environment"])
+
     def test_attach_does_not_rewrite_or_restart_active_service(self):
         from types import SimpleNamespace
         import hashlib
@@ -210,7 +240,8 @@ class FleetTest(unittest.TestCase):
                 "pid": 123, "owner": str(home), "source": str(home),
                 "worker_limit": 6, "elastic_workers": True}))
             fleet.write_fleet_config(home, {"kanban": {"max_in_progress": 6, "max_spawn": 6}})
-            with patch.object(fleet.subprocess, "run", return_value=SimpleNamespace(
+            with patch.object(fleet, "ensure_user_systemd"), \
+                 patch.object(fleet.subprocess, "run", return_value=SimpleNamespace(
                     stdout="ActiveState=active\nMainPID=123\n")) as call:
                 self.assertEqual(fleet.set_live_workers(SimpleNamespace(fleet_home=home, workers=0)), 0)
                 self.assertEqual(json.loads((home / "config.yaml").read_text())["kanban"],
