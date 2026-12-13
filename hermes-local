@@ -259,16 +259,29 @@ PY
 }
 
 ensure_llamacpp() {
-    local kind arches src build repo ref
+    local kind arches src build repo ref qwen4
     kind="$(build_kind)"; arches="$(inventory_arches)"; [[ -n "$arches" ]] || arches=native
+    qwen4="$(python3 - "$PLAN_FILE" <<'PY'
+import json,sys
+print(int(any(s.get('model') == 'qwen4:35b-a3b' or
+              'qwen4-35b-a3b' in s['profile'].get('hf_spec','').lower()
+              for s in json.load(open(sys.argv[1]))['servers'])))
+PY
+)"
     if [[ "$kind" == glm53 ]]; then
         src="$STATE_DIR/llama.cpp-glm53"; repo=https://github.com/unslothai/llama.cpp.git; ref=glm5next/upstream
     else
         src="$STATE_DIR/llama.cpp"; repo=https://github.com/ggml-org/llama.cpp.git; ref=master
     fi
     build="$src/build-cuda-${arches//;/_}"
+    # Qwen4's tokenizer was added upstream on 2026-12-03 (PR #33626).
+    # A separate cache avoids replacing a binary used by other local sessions.
+    if [[ "$qwen4" == 1 ]]; then
+        build="$build-qwen4"
+    fi
     LLAMA_SERVER="$build/bin/llama-server"
-    if [[ -x "$LLAMA_SERVER" && "${CLAUDE_LOCAL_REBUILD:-0}" != 1 ]]; then
+    if [[ -x "$LLAMA_SERVER" && "${CLAUDE_LOCAL_REBUILD:-0}" != 1 ]] && \
+       { [[ "$qwen4" != 1 ]] || [[ -s "$build/.pushbutton-qwen4-tokenizer" ]]; }; then
         say "Using existing CUDA llama.cpp: $LLAMA_SERVER"
         return
     fi
@@ -281,12 +294,20 @@ ensure_llamacpp() {
         say "Cloning llama.cpp ($kind)..."
         git clone --depth=1 --branch "$ref" "$repo" "$src"
     fi
+    if [[ "$qwen4" == 1 ]]; then
+        rm -f -- "$build/.pushbutton-qwen4-tokenizer"
+        grep -Eq 'tokenizer_pre[[:space:]]*==[[:space:]]*"qwen4"' "$src/src/llama-vocab.cpp" ||
+            die "Selected llama.cpp source lacks the Qwen4 tokenizer (upstream PR #33626). Cannot build a compatible server."
+    fi
     local -a cmake_args=(-DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON -DGGML_CUDA_PEER_MAX_BATCH_SIZE=8192 -DLLAMA_OPENSSL=ON -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=$arches")
     [[ -n "${CUDA_ROOT:-}" ]] && cmake_args+=("-DCMAKE_CUDA_COMPILER=$CUDA_ROOT/bin/nvcc" "-DCUDAToolkit_ROOT=$CUDA_ROOT")
     say "Building CUDA llama.cpp for SM: $arches"
     cmake -S "$src" -B "$build" -G Ninja "${cmake_args[@]}"
     cmake --build "$build" --target llama-server -j"$(nproc)"
     [[ -x "$LLAMA_SERVER" ]] || die "CUDA llama-server build failed"
+    if [[ "$qwen4" == 1 ]]; then
+        git -C "$src" rev-parse HEAD > "$build/.pushbutton-qwen4-tokenizer"
+    fi
 }
 
 fetch_qwen_template() {

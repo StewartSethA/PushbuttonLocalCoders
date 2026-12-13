@@ -660,6 +660,7 @@ print('huggingface_hub: 100%',file=sys.stderr)
                      "--max-connection-per-server=3", "--summary-interval=1",
                      "--file-allocation=prealloc", "--retry-wait=10"):
             self.assertIn(flag, args)
+        self.assertNotIn("--max-http-redirect", args)
         event = json.loads((self.cache / ".download-log").read_text())
         self.assertEqual(event["size"], 80)
         self.assertEqual(event["method"], "aria2c")

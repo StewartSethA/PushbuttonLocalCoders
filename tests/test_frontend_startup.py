@@ -83,6 +83,34 @@ CAPTURE="$STATE_DIR/capture"
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
+    def test_hermes_qwen4_bypasses_old_cuda_cache(self):
+        plan = json.loads(self.plan.read_text())
+        plan["servers"][0]["model"] = "qwen4:35b-a3b"
+        plan["servers"][0]["profile"]["build"] = "upstream"
+        self.plan.write_text(json.dumps(plan))
+        self.run_functions("hermes-local", ["build_kind", "ensure_llamacpp"], """
+inventory_arches(){ echo 86; }
+say(){ :; }
+die(){ echo "$*" >&2; exit 1; }
+src="$STATE_DIR/llama.cpp"
+mkdir -p "$src/.git" "$src/src" "$src/build-cuda-86/bin"
+touch "$src/build-cuda-86/bin/llama-server"
+chmod +x "$src/build-cuda-86/bin/llama-server"
+echo 'tokenizer_pre == "qwen4"' > "$src/src/llama-vocab.cpp"
+git(){ if [[ "$*" == *'rev-parse HEAD' ]]; then echo compatible; fi; }
+cmake(){
+  if [[ "$1" == --build ]]; then
+    mkdir -p "$2/bin"; touch "$2/bin/llama-server"; chmod +x "$2/bin/llama-server"
+    echo build >> "$CAPTURE"
+  fi
+}
+ensure_llamacpp
+[[ "$LLAMA_SERVER" == "$src/build-cuda-86-qwen4/bin/llama-server" ]]
+[[ -s "$src/build-cuda-86-qwen4/.pushbutton-qwen4-tokenizer" ]]
+ensure_llamacpp
+[[ "$(wc -l < "$CAPTURE")" == 1 ]]
+""")
+
     def test_hermes_headless_ssh_uses_manager_cli(self):
         result = self.run_functions("hermes-local", ["launch_hermes"], """
 unset DISPLAY WAYLAND_DISPLAY

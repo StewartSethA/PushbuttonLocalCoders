@@ -58,13 +58,14 @@ download_model_with_aria2c() (
         fi
         return
     fi
-    # Keep credentials in the private input file, not in process arguments.
+    # Only unauthenticated classic specs reach aria2c. Authenticated or other
+    # URLs use the validated Python downloader above; never send HF credentials
+    # through aria2c redirects.
     aria2c --dir="$dir" --input-file="$work/urls" \
         --max-concurrent-downloads=4 --max-connection-per-server=3 --split=3 \
         --min-split-size=5M --allow-overwrite=true --auto-file-renaming=false \
         --file-allocation=prealloc --continue=true --summary-interval=1 \
         --check-integrity=true \
-        --max-http-redirect=0 \
         --max-tries=5 --retry-wait=10 --connect-timeout=30 --timeout=60 \
         --console-log-level=warn >&2 || return
     python3 "$PUSHBUTTON_DOWNLOAD_PY" verify "$work/manifest.json" || return

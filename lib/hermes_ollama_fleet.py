@@ -906,7 +906,9 @@ def run(args, stack):
         devices = selected
     count = min(len(devices), 16) if args.gpus is None else args.gpus
     if not 1 <= count <= min(16, len(devices)) or len(set(devices[:count])) != count:
-        raise RuntimeError("Select 1–16 distinct available GPUs.")
+        raise RuntimeError(f"Requested {count} GPUs, but {len(set(devices))} distinct GPUs are visible "
+                           f"({len(devices)} entries); select 1–{min(16, len(set(devices)))} distinct available GPUs. "
+                           "Check nvidia-smi and CUDA_VISIBLE_DEVICES.")
     if getattr(args, "self_test", False):
         args.self_test_count = count
     shared = count == 1
