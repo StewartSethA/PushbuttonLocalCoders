@@ -344,6 +344,18 @@ wait
         self.assertEqual(config["context"]["autoCompactThreshold"],
                          min(self.capacity["compact_trigger"]/7000, second["compact_trigger"]/12000))
 
+    def test_hermes_large_context_compacts_earlier(self):
+        plan = json.loads(self.plan.read_text())
+        plan["servers"][0]["capacity"].update(
+            context=262144, client_context=262144, input_tokens=228352,
+            compact_trigger=182681, output_tokens=32768)
+        self.plan.write_text(json.dumps(plan))
+        self.run_functions("hermes-local", ["configure_profile"],
+                           'hermes(){ printf "%s\\n" "$*" >>"$CAPTURE"; }\n'
+                           'configure_profile fast model-a http://127.0.0.1:19000/v1 low')
+        self.assertIn("config set compression.threshold_tokens 148428",
+                      (self.root / "capture").read_text())
+
     def test_hermes_profile_uses_own_context(self):
         result = self.run_functions("hermes-local", ["configure_profile"],
                                     'hermes(){ printf "%s\\n" "$*" >>"$CAPTURE"; }\n'

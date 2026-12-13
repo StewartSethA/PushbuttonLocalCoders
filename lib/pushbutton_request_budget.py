@@ -22,7 +22,7 @@ class ContextBudgetExceeded(BudgetError):
         self.source = source
         super().__init__(
             f"Maximum context length exceeded: request input {count} ({source}) "
-            f"exceeds route input budget {limit}; compact/summarize history and "
+            f"exceeds route input budget {limit} (physical context {context} tokens); compact/summarize history and "
             "oversized tool results or reduce attachments; history was not truncated")
 
     def error_payload(self):

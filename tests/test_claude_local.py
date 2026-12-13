@@ -1111,7 +1111,10 @@ class GatewayBudgetHTTPTests(unittest.TestCase):
         self.gateway.router.token_counts.clear()
         status, raw, _ = self.request()
         self.assertEqual(status, 400)
-        self.assertIn(b"100000 tokens", raw)
+        error = json.loads(raw)["error"]
+        self.assertEqual(error["code"], "context_length_exceeded")
+        self.assertEqual(error["context_length"], 100000)
+        self.assertEqual(error["input_budget"], 100000 - 8192 - 10000)
         self.assertEqual(sum(p == "/v1/messages" for p, _ in self.requests), 1)
         route["capacity"]["context"] = 262144
         route["capacity"]["safety_tokens"] = 0
@@ -1126,7 +1129,9 @@ class GatewayBudgetHTTPTests(unittest.TestCase):
         self.prompt_tokens = 147023
         status, raw, _ = self.request({"model": "sonnet", "max_tokens": 8192, "messages": []})
         self.assertEqual(status, 400)
-        self.assertIn(b"131072 tokens", raw)
+        error = json.loads(raw)["error"]
+        self.assertEqual(error["code"], "context_length_exceeded")
+        self.assertEqual(error["context_length"], 131072)
         self.assertFalse(any(p == "/v1/messages" for p, _ in self.requests))
 
     def test_combined_capacity_enforces_input_output_and_count_budgets(self):

@@ -451,7 +451,12 @@ configure_profile() {
 import json,sys
 p=json.load(open(sys.argv[1]))
 c=next(s['capacity'] for s in p['servers'] if s['id']==sys.argv[2])
-print(c['client_context'],c['compact_trigger'],c['output_tokens'])
+# Long tool results and tokenizer disagreement can exhaust the route between
+# client compactions. Reserve additional space without raising the hard limit.
+trigger = c['compact_trigger']
+if c['input_tokens'] >= 64000:
+    trigger = min(trigger, c['input_tokens'] * 65 // 100)
+print(c['client_context'],trigger,c['output_tokens'])
 PY
 )"
     read -r client_context compact_trigger output_tokens <<<"$role_budget"
