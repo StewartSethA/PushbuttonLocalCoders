@@ -331,6 +331,38 @@ class ProxyTests(unittest.TestCase):
         status, raw, _ = self.request()
         self.assertEqual(status, 400)
         self.assertIn(b"compact/summarize", raw)
+        error = json.loads(raw)["error"]
+        self.assertEqual(error["code"], "context_length_exceeded")
+        self.assertIn("maximum context length", error["message"].lower())
+        self.assertEqual(error["input_tokens"], 81)
+        self.assertEqual(error["input_budget"], 80)
+        self.assertEqual(self.backend.calls, 0)
+
+    def test_reported_hermes_overflow_can_retry_after_compaction(self):
+        self.backend.props = {"n_ctx_slot": 262144, "total_slots": 1}
+        self.guard.capacity = {"context": 262144, "output_tokens": 32768,
+                               "input_tokens": 228352, "safety_tokens": 1024}
+        self.backend.token_count = 232681
+        original = [{"role": "user", "content": "original history"}]
+        status, raw, _ = self.request(messages=original, max_tokens=32768, stream=True)
+        self.assertEqual(status, 400)
+        error = json.loads(raw)["error"]
+        self.assertEqual(error["code"], "context_length_exceeded")
+        self.assertEqual(error["input_tokens"] - error["input_budget"], 4329)
+        self.assertEqual(error["output_tokens"], 32768)
+        self.assertEqual(self.backend.calls, 0)
+        self.assertEqual(self.backend.rendered_request["messages"], original)
+        self.backend.token_count = 180000
+        compacted = [{"role": "user", "content": "client-compacted history"}]
+        self.assertEqual(self.request(messages=compacted, max_tokens=32768, stream=True)[0], 200)
+        self.assertEqual(self.backend.calls, 1)
+        self.assertEqual(self.backend.rendered_request["messages"], compacted)
+
+    def test_validation_failure_is_not_mislabeled_as_overflow(self):
+        self.backend.tokenization_supported = False
+        status, raw, _ = self.request(stream=True)
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw)["error"]["code"], "capacity_validation_failed")
         self.assertEqual(self.backend.calls, 0)
 
     def test_default_c1_and_explicit_route_admission(self):

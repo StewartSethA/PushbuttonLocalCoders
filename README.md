@@ -1020,3 +1020,8 @@ For custom diagnostics that import Hermes internals, use `hermes-python SCRIPT [
 
 
 Interactive Hermes fleet state now survives normal exits and failed launches. New sessions are isolated under `~/.local/state/pushbutton/hermes-fleets/` (or `PUSHBUTTON_FLEET_STATE_DIR`). To choose a stable private directory, add `--fleet-home "$HOME/.local/state/pushbutton/hermes-main"`. Restart with the same model/fleet flags and directory plus `--resume latest` (or the actual session ID). Existing unrelated directories are rejected, a per-directory lock prevents concurrent use, and saved JSON settings and denial rules are retained while fleet endpoints are refreshed. If Hermes has rewritten the config in non-JSON YAML, the launcher refuses to overwrite it and reports the path. Automated `--self-test` still uses disposable state. This does not recover already-deleted old temporary sessions.
+
+
+### Context-budget recovery
+
+The capacity proxy rejects oversized inputs without modifying history and returns an OpenAI-compatible `error.code: context_length_exceeded` and measured/estimated input budget metadata. Hermes recognizes this code and the `Maximum context length exceeded` message as an overflow requiring its own context-compression recovery, rather than a malformed request. Tokenizer/capacity-validation failures are reported separately and do not falsely claim an overflow. The proxy does not compact or truncate messages, raise the physical context, or reduce the configured output reserve. If compaction cannot fit an exceptionally large current tool result, reduce that result (read in chunks) or manually compact the conversation. Restart the managed launcher/proxy to load the updated error contract.

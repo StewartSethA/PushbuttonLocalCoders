@@ -11,6 +11,30 @@ class BudgetError(ValueError):
     pass
 
 
+class ContextBudgetExceeded(BudgetError):
+    """A request that can potentially fit after client-side compaction."""
+    def __init__(self, count, limit, output, safety, context, source):
+        self.count = count
+        self.limit = limit
+        self.output = output
+        self.safety = safety
+        self.context = context
+        self.source = source
+        super().__init__(
+            f"Maximum context length exceeded: request input {count} ({source}) "
+            f"exceeds route input budget {limit}; compact/summarize history and "
+            "oversized tool results or reduce attachments; history was not truncated")
+
+    def error_payload(self):
+        # OpenAI-style nested code; Hermes recognizes this as context overflow,
+        # even when the HTTP status is 400. Message wording supports older clients.
+        return {"error": {"message": str(self), "type": "invalid_request_error",
+                          "code": "context_length_exceeded", "param": None,
+                          "input_tokens": self.count, "input_budget": self.limit,
+                          "output_tokens": self.output, "safety_tokens": self.safety,
+                          "context_length": self.context, "token_count_source": self.source}}
+
+
 SLA_WARNING = "decode SLA UNKNOWN: min_tps is a target, not a guarantee"
 
 
@@ -255,9 +279,7 @@ def enforce(body, capacity, endpoint, protocol="openai", headers=None, *, count_
     limit = min(integer(capacity.get("input_tokens", context - output - safety), "input_tokens"),
                 context - output - safety)
     if count > limit:
-        raise BudgetError(
-            f"request input {count} ({source}) exceeds route input budget {limit}; "
-            "compact/summarize history and oversized tool results or reduce attachments; history was not truncated")
+        raise ContextBudgetExceeded(count, limit, output, safety, context, source)
     return Admission(count, output, safety, context, source)
 
 

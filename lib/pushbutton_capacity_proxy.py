@@ -76,8 +76,13 @@ class Handler(BaseHTTPRequestHandler):
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
                 admission = budget.enforce(body, route["capacity"], route["url"], headers=headers,
                                            backend=route.get("backend", "llama.cpp"))
+            except budget.ContextBudgetExceeded as exc:
+                return self.reply(400, exc.error_payload())
             except budget.BudgetError as exc:
-                return self.reply(400, {"error": {"message": str(exc), "type": "context_budget_exceeded"}})
+                # Tokenizer/capacity validation errors are not proven input overflow.
+                # Do not send clients into needless history-compaction loops.
+                return self.reply(400, {"error": {"message": str(exc), "type": "invalid_request_error",
+                                                  "code": "capacity_validation_failed"}})
             if not any(k in body for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")):
                 body["max_tokens"] = admission.output_tokens
             self.forward(body, admission.source, route["url"])
