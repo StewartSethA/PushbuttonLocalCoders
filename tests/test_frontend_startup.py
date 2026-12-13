@@ -88,11 +88,16 @@ CAPTURE="$STATE_DIR/capture"
         plan["servers"][0]["model"] = "qwen4:35b-a3b"
         plan["servers"][0]["profile"]["build"] = "upstream"
         self.plan.write_text(json.dumps(plan))
-        self.run_functions("hermes-local", ["build_kind", "ensure_llamacpp"], """
+        self.run_functions("hermes-local", ["build_kind", "find_working_ninja", "ensure_llamacpp"], """
 inventory_arches(){ echo 86; }
 say(){ :; }
 die(){ echo "$*" >&2; exit 1; }
 src="$STATE_DIR/llama.cpp"
+mkdir -p "$STATE_DIR/broken" "$STATE_DIR/working"
+printf '#!/bin/sh\\nexit 1\\n' > "$STATE_DIR/broken/ninja"
+printf '#!/bin/sh\\necho 1.11.1\\n' > "$STATE_DIR/working/ninja"
+chmod +x "$STATE_DIR/broken/ninja" "$STATE_DIR/working/ninja"
+export PATH="$STATE_DIR/broken:$STATE_DIR/working:$PATH"
 mkdir -p "$src/.git" "$src/src" "$src/build-cuda-86/bin"
 touch "$src/build-cuda-86/bin/llama-server"
 chmod +x "$src/build-cuda-86/bin/llama-server"
@@ -106,6 +111,8 @@ cmake(){
   if [[ "$1" == --build ]]; then
     mkdir -p "$2/bin"; touch "$2/bin/llama-server"; chmod +x "$2/bin/llama-server"
     echo build >> "$CAPTURE"
+  else
+    [[ "$*" == *"-DCMAKE_MAKE_PROGRAM=$STATE_DIR/working/ninja"* ]] || return 1
   fi
 }
 ensure_llamacpp
@@ -114,6 +121,22 @@ ensure_llamacpp
 ensure_llamacpp
 [[ "$(wc -l < "$CAPTURE")" == 1 ]]
 """)
+
+    def test_frontends_skip_broken_ninja_wrapper(self):
+        broken, working = self.root / "broken", self.root / "working"
+        broken.mkdir()
+        working.mkdir()
+        for directory, body in ((broken, "exit 1"), (working, "echo 1.11.1")):
+            exe = directory / "ninja"
+            exe.write_text("#!/bin/sh\n" + body + "\n")
+            exe.chmod(0o755)
+        for frontend in FRONTENDS:
+            with self.subTest(frontend=frontend):
+                result = subprocess.run(
+                    ["/bin/bash", "-c", shell_function(frontend, "find_working_ninja") + "\nfind_working_ninja"],
+                    env={**os.environ, "PATH": f"{broken}:{working}"},
+                    capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout.strip(), str(working / "ninja"))
 
     def test_hermes_headless_ssh_uses_manager_cli(self):
         result = self.run_functions("hermes-local", ["launch_hermes"], """

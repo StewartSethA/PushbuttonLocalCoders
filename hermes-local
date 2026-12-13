@@ -93,11 +93,23 @@ flags above. Set searxng + firecrawl with self-hosted URLs for a private stack.
 EOF
 }
 
+find_working_ninja() {
+    local candidate
+    while IFS= read -r candidate; do
+        if "$candidate" --version >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done < <(type -aP ninja ninja-build 2>/dev/null || true)
+    return 1
+}
+
 base_deps_missing() {
     local -a missing=() c
-    for c in git cmake ninja python3 curl tar cc c++ lspci flock tail; do
+    for c in git cmake python3 curl tar cc c++ lspci flock tail; do
         have_cmd "$c" || missing+=("$c")
     done
+    find_working_ninja >/dev/null || missing+=("ninja")
     if ! have_cmd pkg-config; then
         missing+=("pkg-config")
     elif ! pkg-config --exists openssl 2>/dev/null; then
@@ -261,7 +273,7 @@ PY
 }
 
 ensure_llamacpp() {
-    local kind arches src build repo ref qwen4
+    local kind arches src build repo ref qwen4 ninja
     kind="$(build_kind)"; arches="$(inventory_arches)"; [[ -n "$arches" ]] || arches=native
     qwen4="$(python3 - "$PLAN_FILE" <<'PY'
 import json,sys
@@ -287,6 +299,8 @@ PY
         say "Using existing CUDA llama.cpp: $LLAMA_SERVER"
         return
     fi
+    ninja="$(find_working_ninja)" || die "No working Ninja executable found; install ninja-build and rerun."
+    say "Using Ninja: $ninja"
     if [[ -d "$src/.git" ]]; then
         say "Updating llama.cpp ($kind)..."
         git -C "$src" fetch --depth=1 origin "+refs/heads/$ref:refs/remotes/origin/$ref"
@@ -304,7 +318,7 @@ PY
     local -a cmake_args=(-DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON -DGGML_CUDA_PEER_MAX_BATCH_SIZE=8192 -DLLAMA_OPENSSL=ON -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=$arches")
     [[ -n "${CUDA_ROOT:-}" ]] && cmake_args+=("-DCMAKE_CUDA_COMPILER=$CUDA_ROOT/bin/nvcc" "-DCUDAToolkit_ROOT=$CUDA_ROOT")
     say "Building CUDA llama.cpp for SM: $arches"
-    cmake -S "$src" -B "$build" -G Ninja "${cmake_args[@]}"
+    cmake -S "$src" -B "$build" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "${cmake_args[@]}"
     cmake --build "$build" --target llama-server -j"$(nproc)"
     [[ -x "$LLAMA_SERVER" ]] || die "CUDA llama-server build failed"
     if [[ "$qwen4" == 1 ]]; then

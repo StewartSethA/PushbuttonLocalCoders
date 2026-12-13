@@ -154,11 +154,24 @@ for w in p['workers']:
 print(';'.join(sorted(a,key=int)))
 PY
 }
+find_working_ninja() {
+    local candidate
+    while IFS= read -r candidate; do
+        if "$candidate" --version >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done < <(type -aP ninja ninja-build 2>/dev/null || true)
+    return 1
+}
+
 ensure_llamacpp(){
- local arches src build
+ local arches src build ninja
  arches="$(inventory_arches)"; [[ -n "$arches" ]] || arches=native
  src="$STATE_DIR/llama.cpp"; build="$src/build-cuda-${arches//;/_}"; LLAMA_SERVER="$build/bin/llama-server"
  if [[ -x "$LLAMA_SERVER" && "${CLAUDE_LOCAL_REBUILD:-0}" != 1 ]]; then say "Using existing CUDA llama.cpp: $LLAMA_SERVER"; return; fi
+ ninja="$(find_working_ninja)" || die "No working Ninja executable found; install ninja-build and rerun."
+ say "Using Ninja: $ninja"
  if [[ -d "$src/.git" ]]; then
    say "Updating llama.cpp..."; git -C "$src" fetch --depth=1 origin master; git -C "$src" reset --hard origin/master
  else
@@ -166,7 +179,7 @@ ensure_llamacpp(){
  fi
  local -a ca=(-DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON -DGGML_CUDA_PEER_MAX_BATCH_SIZE=8192 -DLLAMA_OPENSSL=ON -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=$arches")
  [[ -n "${CUDA_ROOT:-}" ]] && ca+=("-DCMAKE_CUDA_COMPILER=$CUDA_ROOT/bin/nvcc" "-DCUDAToolkit_ROOT=$CUDA_ROOT")
- cmake -S "$src" -B "$build" -G Ninja "${ca[@]}"; cmake --build "$build" --target llama-server -j"$(nproc)"
+ cmake -S "$src" -B "$build" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "${ca[@]}"; cmake --build "$build" --target llama-server -j"$(nproc)"
 }
 fetch_qwen_template(){
  QWEN_TEMPLATE="$STATE_DIR/templates/qwen-fixed.jinja"; mkdir -p "$(dirname "$QWEN_TEMPLATE")"
@@ -432,7 +445,7 @@ fi
 [[ "$CTX" =~ ^[0-9]+$ && "$CLIENT_CTX" =~ ^[0-9]+$ ]]||die "context values must be integers"
 for c in git cmake python3 curl tar flock;do have "$c"||die "$c is required";done
 # Without a working NVIDIA GPU every agent is deployed on the CPU automatically.
-if have nvidia-smi && nvidia-smi >/dev/null 2>&1; then have ninja || die "ninja is required"
+if have nvidia-smi && nvidia-smi >/dev/null 2>&1; then have ninja || have ninja-build || die "ninja is required"
 elif [[ "${PUSHBUTTON_DISABLE_CPU_FALLBACK:-0}" == 1 ]]; then die "nvidia-smi is required"
 else ((QUIET)) || say "No NVIDIA GPU detected; deploying agents on the CPU with host-specific llama.cpp optimizations."; fi
 source "$ROOT/lib/pushbutton_folders.sh"
