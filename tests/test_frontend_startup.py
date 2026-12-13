@@ -97,7 +97,11 @@ mkdir -p "$src/.git" "$src/src" "$src/build-cuda-86/bin"
 touch "$src/build-cuda-86/bin/llama-server"
 chmod +x "$src/build-cuda-86/bin/llama-server"
 echo 'tokenizer_pre == "qwen4"' > "$src/src/llama-vocab.cpp"
-git(){ if [[ "$*" == *'rev-parse HEAD' ]]; then echo compatible; fi; }
+git(){
+  if [[ "$*" == *' fetch '* ]]; then
+    [[ "$*" == *'+refs/heads/master:refs/remotes/origin/master'* ]] || return 1
+  elif [[ "$*" == *'rev-parse HEAD' ]]; then echo compatible; fi
+}
 cmake(){
   if [[ "$1" == --build ]]; then
     mkdir -p "$2/bin"; touch "$2/bin/llama-server"; chmod +x "$2/bin/llama-server"

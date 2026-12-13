@@ -68,6 +68,34 @@ class FleetTest(unittest.TestCase):
             args.gpus = None
             self.assertEqual(fleet.choose_gpu_allocation(cards, 4, args), ["b", "c"])
 
+    def test_attach_does_not_rewrite_or_restart_active_service(self):
+        from types import SimpleNamespace
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "fleet"
+            home.mkdir(mode=0o700)
+            (home / ".pushbutton-fleet").write_text("saved")
+            (home / ".fleet-ready").write_text(json.dumps({
+                "pid": 123, "owner": str(home), "source": str(home),
+                "coder_url": "http://127.0.0.1:19288/v1", "hermes": "hermes"}))
+            units = root / "systemd/user"
+            units.mkdir(parents=True)
+            name = "pushbutton-hermes-" + hashlib.sha256(str(home).encode()).hexdigest()[:16] + ".service"
+            unit = units / name
+            unit.write_text("existing service settings")
+            args = SimpleNamespace(fleet_home=home, attach=True, resume=None, tui=True)
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)}), \
+                 patch.object(fleet.shutil, "which", return_value="systemctl"), \
+                 patch.object(fleet.subprocess, "run", return_value=SimpleNamespace(
+                     returncode=0, stdout="ActiveState=active\nMainPID=123\n", stderr="")) as call, \
+                 patch.object(fleet, "attach_persistent_frontend", return_value=0) as frontend:
+                self.assertEqual(fleet.launch_persistent(args, ["--persistent", "--attach"]), 0)
+                self.assertEqual(unit.read_text(), "existing service settings")
+                self.assertTrue(all(c.args[0][2] in ("show", "show-environment")
+                                    for c in call.call_args_list))
+                self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui"])
+
     def test_live_worker_control_pauses_and_restores_without_restart(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp:

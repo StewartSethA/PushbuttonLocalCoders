@@ -770,7 +770,7 @@ def service_arguments(argv, home):
         if arg in ("--fleet-home", "--resume"):
             skip = True
             continue
-        if arg.startswith(("--fleet-home=", "--resume=")) or arg in ("--persistent", "--tui"):
+        if arg.startswith(("--fleet-home=", "--resume=")) or arg in ("--persistent", "--tui", "--attach"):
             continue
         result.append(arg)
     return result + ["--fleet-home", str(home), "--fleet-service"]
@@ -913,15 +913,21 @@ def launch_persistent(args, argv):
     unit_dir = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "systemd/user"
     unit_dir.mkdir(parents=True, exist_ok=True)
     path = unit_dir / unit
-    content = persistent_unit(home, argv, Path.cwd(), os.environ)
+    attach_only = getattr(args, "attach", False)
+    content = None if attach_only else persistent_unit(home, argv, Path.cwd(), os.environ)
     if path.is_symlink():
         raise RuntimeError(f"Refusing symlinked service unit: {path}")
-    if path.exists() and path.read_text() != content:
+    if attach_only:
+        state = systemd_service_state(ctl, unit)
+        if not path.is_file() or state.get("ActiveState") not in ("active", "activating", "reloading"):
+            raise RuntimeError(f"No running persistent fleet at {home}; launch it normally first.")
+    elif path.exists() and path.read_text() != content:
         state = systemd_service_state(ctl, unit)
         if state.get("ActiveState") in ("active", "activating", "reloading", "deactivating"):
             raise RuntimeError(f"Fleet running or restarting with different settings. "
-                               f"Stop {unit} before changing them.")
-    if not path.exists() or path.read_text() != content:
+                               f"Reconnect with --persistent --attach --fleet-home {home} --tui, "
+                               f"or stop {unit} before changing its configuration.")
+    if not attach_only and (not path.exists() or path.read_text() != content):
         fd, tmp = tempfile.mkstemp(prefix=".pushbutton-unit-", dir=unit_dir)
         try:
             with os.fdopen(fd, "w") as stream:
@@ -930,16 +936,17 @@ def launch_persistent(args, argv):
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-    ctl("daemon-reload")
-    # A deliberate relaunch after a failed start should not inherit the old
-    # restart-rate counter. Never reset or restart a healthy running service.
-    state = systemd_service_state(ctl, unit)
-    if state.get("ActiveState") == "failed":
-        ctl("reset-failed", unit)
-    try:
-        ctl("enable", "--now", unit)
-    except RuntimeError as exc:
-        raise persistent_service_failure(unit, str(exc)) from exc
+    if not attach_only:
+        ctl("daemon-reload")
+        # A deliberate relaunch after a failed start should not inherit the old
+        # restart-rate counter. Never reset or restart a healthy running service.
+        state = systemd_service_state(ctl, unit)
+        if state.get("ActiveState") == "failed":
+            ctl("reset-failed", unit)
+        try:
+            ctl("enable", "--now", unit)
+        except RuntimeError as exc:
+            raise persistent_service_failure(unit, str(exc)) from exc
     print(f"Persistent fleet: {home}\nService: {unit}\n"
           f"Logs: journalctl --user -u {unit} -f\n"
           f"Stop: systemctl --user disable --now {unit}\n"
@@ -1268,6 +1275,7 @@ def main():
         "CLAUDE_LOCAL_STATE", "~/.local/share/pushbutton/claude-local")) / "hermes-fleet-logs")
     parser.add_argument("--tui", action="store_true")
     parser.add_argument("--persistent", action="store_true", help="boot-enabled user service, native Kanban team and independent frontend")
+    parser.add_argument("--attach", action="store_true", help="reconnect to an existing --persistent fleet without modifying or restarting its service")
     parser.add_argument("--workers", type=int, metavar="N", help="change running persistent fleet's native Kanban worker limit; 0 drains and pauses dispatch")
     parser.add_argument("--fleet-service", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--fleet-home", type=Path, help="private persistent fleet directory; defaults to a new saved session")
@@ -1277,6 +1285,8 @@ def main():
     parser.add_argument("--ollama-no-update", action="store_true",
                         help="reuse a working installed Ollama without checking releases (install if absent)")
     args = parser.parse_args()
+    if args.attach and (not args.persistent or args.fleet_service or args.self_test or args.workers is not None):
+        parser.error("--attach requires --persistent and an existing fleet")
     if args.workers is not None:
         if args.self_test or args.fleet_service or args.resume or args.tui:
             parser.error("--workers controls an existing fleet without launching a frontend")

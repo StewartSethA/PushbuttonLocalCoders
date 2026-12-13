@@ -204,8 +204,9 @@ record the unit/job ID and inspect it before retrying. Interactive turns
 are not automatically replayed after interruption; Kanban owns task recovery.
 
 Use --fleet-home PATH to reuse a previously saved fleet directory rather than
-creating the default persistent one. Re-run the same command from the same
-project and environment to reconnect; add --resume latest to resume a chat.
+creating the default persistent one. Reconnect without changing service settings using --persistent --attach
+--fleet-home PATH --tui; add --resume latest to resume a chat. This attaches
+to the currently running version, not a hot upgrade of the supervisor.
 From the TUI, ask the director to decompose and dispatch the research
 objective using Kanban rather than transient delegation. To see the board
 from a separate shell, set both HERMES_HOME and HERMES_KANBAN_HOME to the

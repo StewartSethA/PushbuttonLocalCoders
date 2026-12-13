@@ -42,6 +42,7 @@ cat <<'EOF'
 Usage:
   hermes-local --ollama-fleet [MODEL] [--gpus N] [--persistent] [--tui] [--help]
   hermes-local --ollama-fleet [--fleet-home PATH] --workers N
+  hermes-local --ollama-fleet --persistent --attach [--fleet-home PATH] [--tui]
   hermes-local [MODEL [MODEL [MODEL [MODEL]]]] [options]
 
 Models use the same positional mapping as claude-local:
@@ -288,7 +289,7 @@ PY
     fi
     if [[ -d "$src/.git" ]]; then
         say "Updating llama.cpp ($kind)..."
-        git -C "$src" fetch --depth=1 origin "$ref:refs/remotes/origin/$ref"
+        git -C "$src" fetch --depth=1 origin "+refs/heads/$ref:refs/remotes/origin/$ref"
         git -C "$src" checkout -q "$ref" 2>/dev/null || git -C "$src" checkout -q -B "$ref" "origin/$ref"
         git -C "$src" reset --hard "origin/$ref"
     else
