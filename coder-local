@@ -179,6 +179,11 @@ ensure_llamacpp(){
  fi
  local -a ca=(-DGGML_CUDA=ON -DGGML_CUDA_FA_ALL_QUANTS=ON -DGGML_CUDA_PEER_MAX_BATCH_SIZE=8192 -DLLAMA_OPENSSL=ON -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=$arches")
  [[ -n "${CUDA_ROOT:-}" ]] && ca+=("-DCMAKE_CUDA_COMPILER=$CUDA_ROOT/bin/nvcc" "-DCUDAToolkit_ROOT=$CUDA_ROOT")
+ if [[ -n "${PUSHBUTTON_HOSTCC_LIBDIR:-}" ]]; then
+     ca+=("-DCMAKE_BUILD_RPATH=$PUSHBUTTON_HOSTCC_LIBDIR" "-DCMAKE_INSTALL_RPATH=$PUSHBUTTON_HOSTCC_LIBDIR"
+         "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,\"$PUSHBUTTON_HOSTCC_LIBDIR\""
+         "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath-link,\"$PUSHBUTTON_HOSTCC_LIBDIR\"")
+ fi
  cmake -S "$src" -B "$build" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "${ca[@]}"; cmake --build "$build" --target llama-server -j"$(nproc)"
 }
 fetch_qwen_template(){

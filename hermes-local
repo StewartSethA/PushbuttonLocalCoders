@@ -323,6 +323,11 @@ PY
         cmake_args+=("-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX" "-DCMAKE_CUDA_HOST_COMPILER=$CXX")
     fi
     say "Building CUDA llama.cpp for SM: $arches"
+    if [[ -n "${PUSHBUTTON_HOSTCC_LIBDIR:-}" ]]; then
+        cmake_args+=("-DCMAKE_BUILD_RPATH=$PUSHBUTTON_HOSTCC_LIBDIR" "-DCMAKE_INSTALL_RPATH=$PUSHBUTTON_HOSTCC_LIBDIR"
+            "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,\"$PUSHBUTTON_HOSTCC_LIBDIR\""
+            "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath-link,\"$PUSHBUTTON_HOSTCC_LIBDIR\"")
+    fi
     cmake -S "$src" -B "$build" -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" "${cmake_args[@]}"
     jobs="$(python3 - <<'PY'
 import os

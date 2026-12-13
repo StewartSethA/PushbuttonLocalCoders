@@ -63,6 +63,31 @@ claude_local_install_private_hostcc() {
     return 1
 }
 
+claude_local_private_runtime() {
+    local prefix="$1" libdir="$1/lib" runtime
+    # The compiler driver may find libgomp during compilation, but the linker
+    # and ELF loader must also find it as a transitive shared dependency.
+    if [[ ! -r "$libdir/libgomp.so.1" ]]; then
+        runtime="$("$CXX" -print-file-name=libgomp.so.1)" || return 1
+        if [[ "$runtime" == "$prefix/"* && -r "$runtime" ]]; then
+            libdir="$(dirname "$runtime")"
+        else
+            echo "[claude-local] Private compiler is missing libgomp.so.1 under $prefix; repair the compiler environment before building." >&2
+            return 1
+        fi
+    fi
+    export PUSHBUTTON_HOSTCC_LIBDIR="$libdir"
+    case ":${LD_LIBRARY_PATH:-}:" in
+        *":$libdir:"*) ;;
+        *) export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}";;
+    esac
+    case ":${LIBRARY_PATH:-}:" in
+        *":$libdir:"*) ;;
+        *) export LIBRARY_PATH="$libdir${LIBRARY_PATH:+:$LIBRARY_PATH}";;
+    esac
+    echo "[claude-local] Private compiler runtime: $libdir" >&2
+}
+
 claude_local_prepare_hostcc() {
     local state="${CLAUDE_LOCAL_STATE:-$HOME/.local/share/pushbutton/claude-local}"
     local cc cxx major hostprefix mm preferred="${PUSHBUTTON_HOST_GCC:-12}" max_major=14 nvcc_version
@@ -82,6 +107,9 @@ claude_local_prepare_hostcc() {
        { [[ -z "${PUSHBUTTON_HOST_GCC:-}" ]] || [[ "$major" == "$preferred" ]]; } && \
        [[ -n "$cxx" ]] && claude_local_use_hostcc "$cc" "$cxx"; then
         export PUSHBUTTON_HOSTCC_KEY="gcc$major"
+        if [[ "$cc" == "$state/gcc-$major/bin/"* ]]; then
+            claude_local_private_runtime "$state/gcc-$major" || return 1
+        fi
         return 0
     fi
 
@@ -111,6 +139,7 @@ claude_local_prepare_hostcc() {
         claude_local_install_private_hostcc "$mm" "$state" "$hostprefix" "$preferred" || return 1
     fi
     claude_local_use_hostcc "$hostprefix/bin/gcc" "$hostprefix/bin/g++" || return 1
+    claude_local_private_runtime "$hostprefix" || return 1
     export PUSHBUTTON_HOSTCC_KEY="gcc$preferred"
     echo "[claude-local] Using private GCC $preferred for llama.cpp and CUDA host compilation: $CC" >&2
 }

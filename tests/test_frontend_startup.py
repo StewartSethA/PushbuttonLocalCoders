@@ -94,6 +94,7 @@ say(){ :; }
 warn(){ :; }
 die(){ echo "$*" >&2; exit 1; }
 unset PUSHBUTTON_HOSTCC_KEY
+export PUSHBUTTON_HOSTCC_LIBDIR="$STATE_DIR/gcc-12/lib"
 export PUSHBUTTON_BUILD_JOBS=2
 src="$STATE_DIR/llama.cpp"
 mkdir -p "$STATE_DIR/broken" "$STATE_DIR/working"
@@ -117,6 +118,8 @@ cmake(){
     echo build >> "$CAPTURE"
   else
     [[ "$*" == *"-DCMAKE_MAKE_PROGRAM=$STATE_DIR/working/ninja"* ]] || return 1
+    [[ "$*" == *"-DCMAKE_BUILD_RPATH=$PUSHBUTTON_HOSTCC_LIBDIR"* ]] || return 1
+    [[ "$*" == *"-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath-link,"* ]] || return 1
   fi
 }
 ensure_llamacpp
@@ -125,6 +128,21 @@ ensure_llamacpp
 ensure_llamacpp
 [[ "$(wc -l < "$CAPTURE")" == 1 ]]
 """)
+
+    def test_private_hostcc_runtime_paths(self):
+        helper = ROOT / "lib" / "claude_local_hostcc.sh"
+        prefix = self.root / "gcc-12"
+        lib = prefix / "lib"
+        lib.mkdir(parents=True)
+        (lib / "libgomp.so.1").touch()
+        result = subprocess.run(
+            ["bash", "-euc", 'source "$1"; claude_local_private_runtime "$2"; '
+             'claude_local_private_runtime "$2"; '
+             'printf "%s\\n" "$PUSHBUTTON_HOSTCC_LIBDIR" "$LD_LIBRARY_PATH" "$LIBRARY_PATH"',
+             "bash", str(helper), str(prefix)],
+            env={**os.environ, "LD_LIBRARY_PATH": "/existing/runtime", "LIBRARY_PATH": "/existing/link"},
+            capture_output=True, text=True, check=True, timeout=10)
+        self.assertEqual(result.stdout.splitlines(), [str(lib), f"{lib}:/existing/runtime", f"{lib}:/existing/link"])
 
     def test_private_hostcc_retries_with_isolated_package_cache(self):
         helper = ROOT / "lib" / "claude_local_hostcc.sh"
