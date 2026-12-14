@@ -141,6 +141,7 @@ install_base_deps() {
     local before after
     before="$(base_deps_missing)"
     [[ -z "$before" ]] && return 0
+    [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]] || die "Missing host prerequisites: $(printf '%s' "$before" | tr '\n' ' '). Load site modules or install them in your user environment and rerun."
 
     say "Installing missing build/runtime dependencies..."
     if have_cmd apt-get; then
@@ -165,6 +166,7 @@ install_base_deps() {
 ensure_nvidia_driver() {
     have_cmd nvidia-smi && nvidia-smi >/dev/null 2>&1 && return 0
     have_cmd lspci && lspci -nn 2>/dev/null | grep -qi NVIDIA || die "no working NVIDIA GPU/driver detected"
+    [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]] || die "NVIDIA driver unavailable; load a working GPU driver or ask the host administrator."
     if have_cmd apt-get && grep -qi '^ID=ubuntu' /etc/os-release 2>/dev/null; then
         say "Installing Ubuntu's recommended NVIDIA driver..."
         apt_update_best_effort
@@ -204,12 +206,14 @@ install_claude_code() {
     say "Claude Code not found; installing it..."
     if curl -fL --show-error https://claude.ai/install.sh | bash; then export PATH="$HOME/.local/bin:$PATH"; fi
     have_cmd claude && return 0
-    if ! have_cmd npm; then
+    if ! have_cmd npm && [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]]; then
         have_cmd apt-get && sudo apt-get install -y nodejs npm || true
         have_cmd dnf && sudo dnf install -y nodejs npm || true
     fi
     have_cmd npm || die "could not install Claude Code"
-    npm install -g @anthropic-ai/claude-code
+    mkdir -p "$HOME/.local"
+    export PATH="$HOME/.local/bin:$PATH"
+    npm install -g --prefix "$HOME/.local" @anthropic-ai/claude-code
     have_cmd claude || die "Claude Code installed but is not in PATH"
 }
 
