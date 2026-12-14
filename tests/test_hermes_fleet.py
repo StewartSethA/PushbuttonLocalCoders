@@ -453,11 +453,15 @@ class FleetTest(unittest.TestCase):
                 calls.append(args)
                 self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
                 if args[0] == "bash":
+                    guard = Path(kwargs["env"]["PATH"].split(os.pathsep)[0])
+                    self.assertEqual((guard / "sudo").read_text(), "#!/bin/sh\nexit 126\n")
+                    self.assertTrue(os.access(guard / "sudo", os.X_OK))
                     binary.parent.mkdir(parents=True)
                     binary.write_text("#!/bin/sh\nexit 0\n")
                     binary.chmod(0o755)
             with patch.object(fleet.Path, "home", return_value=home), \
-                 patch.dict(os.environ, {"PATH": "/nonexistent", "HERMES_HOME": str(home / ".hermes")}), \
+                 patch.dict(os.environ, {"PATH": "/nonexistent", "HERMES_HOME": str(home / ".hermes"),
+                                         "PUSHBUTTON_ALLOW_SYSTEM_INSTALL": "0"}), \
                  patch.object(fleet.shutil, "which", side_effect=which), \
                  patch.object(fleet.subprocess, "run", side_effect=run):
                 self.assertEqual(fleet.ensure_hermes(), str(binary))
