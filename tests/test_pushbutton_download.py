@@ -857,7 +857,12 @@ timeout() {
 }
 ensure_aria2c; ensure_aria2c
 """
-        proc = self.shell(prelude)
+        proc = self.shell("PUSHBUTTON_ALLOW_SYSTEM_INSTALL=0; " + prelude.replace(
+            "ensure_aria2c; ensure_aria2c", "if ensure_aria2c; then exit 9; fi"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Using sequential", proc.stderr)
+        self.assertFalse(self.calls.exists())
+        proc = self.shell("PUSHBUTTON_ALLOW_SYSTEM_INSTALL=1; " + prelude)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr.count("Enabling fast"), 1)
         args = self.calls.read_text()
@@ -886,7 +891,7 @@ timeout() { printf '%s\\n' "$*" >> "$TEST_CALLS"; echo 'permission denied'; retu
 if ensure_aria2c; then exit 9; fi
 if ensure_aria2c; then exit 9; fi
 """
-        proc = self.shell(body)
+        proc = self.shell("PUSHBUTTON_ALLOW_SYSTEM_INSTALL=1; " + body)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr.count("Using sequential"), 1)
         self.assertNotIn("permission denied", proc.stdout + proc.stderr)
