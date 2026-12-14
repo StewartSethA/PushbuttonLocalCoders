@@ -4,11 +4,15 @@ on:
     paths:
       - 'patches/hermes-operator-queue*.patch'
       - 'tests/hermes_queue_policy_check.py'
+      - 'tests/test_hermes_queue_patch.py'
+      - 'lib/hermes_queue_patch.py'
       - '.github/workflows/hermes-operator-queue.yml'
   pull_request:
     paths:
       - 'patches/hermes-operator-queue*.patch'
       - 'tests/hermes_queue_policy_check.py'
+      - 'tests/test_hermes_queue_patch.py'
+      - 'lib/hermes_queue_patch.py'
       - '.github/workflows/hermes-operator-queue.yml'
   workflow_dispatch:
 jobs:
@@ -29,6 +33,10 @@ jobs:
           repository: NousResearch/hermes-agent
           ref: ${{ matrix.ref }}
           path: upstream
+      - name: Verify managed lifecycle and exact-source check
+        run: |
+          python3 tests/test_hermes_queue_patch.py
+          python3 lib/hermes_queue_patch.py check --source upstream
       - name: Apply and compile in isolated checkout
         run: |
           git -C upstream apply --check "$PWD/${{ matrix.patch }}"
