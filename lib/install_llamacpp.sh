@@ -137,6 +137,10 @@ ensure_build_deps() {
             command -v make   &>/dev/null || pkgs+=(make)
             command -v gcc    &>/dev/null || pkgs+=(gcc g++)
             if (( ${#pkgs[@]} > 0 )); then
+                if ! [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]]; then
+                    tui_warn "Missing build prerequisites: ${pkgs[*]}. Load site modules or install locally."
+                    return 1
+                fi
                 if command -v apt-get &>/dev/null; then
                     sudo apt-get install -y "${pkgs[@]}" build-essential 2>/dev/null
                 elif command -v dnf &>/dev/null; then
@@ -147,8 +151,12 @@ ensure_build_deps() {
             fi
             ;;
         mac)
-            xcode-select --install 2>/dev/null || true
-            command -v cmake &>/dev/null || brew install cmake 2>/dev/null || true
+            if [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]]; then
+                xcode-select --install 2>/dev/null || true
+                command -v cmake &>/dev/null || brew install cmake 2>/dev/null || true
+            else
+                command -v clang &>/dev/null && command -v cmake &>/dev/null || { tui_warn "Missing clang or cmake; install user-accessible build tools."; return 1; }
+            fi
             ;;
     esac
     tui_success "Build dependencies ready ✓"
@@ -264,7 +272,7 @@ build_llamacpp() {
     local os
     os=$(detect_os)
 
-    ensure_build_deps "$os"
+    ensure_build_deps "$os" || return 1
     clone_or_update_llamacpp
 
     local build_success=false
