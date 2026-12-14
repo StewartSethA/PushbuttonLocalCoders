@@ -151,7 +151,7 @@ ensure_nvidia_driver() {
 ensure_hermes() {
     if have_cmd hermes; then return 0; fi
     say "Hermes Agent not found; installing the official CLI..."
-    curl -fL --show-error https://hermes-agent.nousresearch.com/install.sh | bash
+    PYTHONPATH="$ROOT/lib${PYTHONPATH:+:$PYTHONPATH}" python3 -c 'from hermes_ollama_fleet import ensure_hermes; ensure_hermes()' || die "User-local Hermes installation failed"
     export PATH="$HOME/.local/bin:$PATH"
     have_cmd hermes || die "Hermes installer completed but 'hermes' is not in PATH"
 }
