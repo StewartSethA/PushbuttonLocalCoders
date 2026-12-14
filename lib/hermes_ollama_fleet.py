@@ -800,14 +800,19 @@ def persistent_unit(home, argv, cwd, environ):
             or working_dir.endswith("\\") or any(c in working_dir for c in ("\n", "\r", "\0"))):
         raise RuntimeError("Unsupported systemd working directory path.")
     working_dir = working_dir.replace("%", "%%")
-    cmd = [sys.executable, str(Path(__file__).resolve()), *service_arguments(argv, home)]
+    log_path = str(home / "fleet-service.log")
+    if not Path(log_path).is_absolute() or any(ch in log_path for ch in ("\n", "\r", "\0")):
+        raise RuntimeError("Unsupported persistent service log path.")
+    log_path = log_path.replace("%", "%%")
+    cmd = [sys.executable, "-u", str(Path(__file__).resolve()), *service_arguments(argv, home)]
     lines = ["[Unit]", "Description=Pushbutton persistent Hermes GPU fleet",
              "StartLimitIntervalSec=300", "StartLimitBurst=5", "[Service]", "Type=simple",
              "WorkingDirectory=" + working_dir,
              # ':' disables systemd's $VAR expansion; no shell is involved.
              "ExecStart=:" + " ".join(systemd_quote(a) for a in cmd),
              "Restart=on-failure", "RestartPreventExitStatus=78", "RestartSec=15s", "TimeoutStopSec=120s",
-             "KillMode=control-group", "UMask=0077"]
+             "KillMode=control-group", "UMask=0077",
+             "StandardOutput=append:" + log_path, "StandardError=inherit"]
     lines.extend("Environment=" + systemd_quote(k + "=" + environ[k])
                  for k in keys if k in environ)
     return "\n".join(lines + ["[Install]", "WantedBy=default.target", ""])
@@ -876,7 +881,7 @@ def ensure_user_systemd():
         detail = retry_detail or detail
     raise RuntimeError("Cannot reach systemd user manager: " + (detail or "no diagnostic returned")
                        + f"\nExpected runtime directory: /run/user/{os.getuid()}"
-                       + "\nIf permitted, run: sudo loginctl enable-linger \"$USER\""
+                       + "\nNo administrative access is needed or attempted. If user services are unavailable, run without --persistent inside your authorized allocation."
                        + "\nThen reconnect via SSH or retry the launcher. "
                        "If this host does not provide systemd user services, ask its administrator. "
                        "No fleet was started or stopped.")
@@ -939,11 +944,24 @@ def attach_persistent_frontend(launch, env):
         return subprocess.call(launch, env=env, stdin=tty)
 
 
-def persistent_service_failure(unit, reason):
+def persistent_service_failure(unit, reason, home=None):
     """Show local service diagnostics without requiring another command."""
     blocks = [reason, f"Service: {unit}"]
-    for cmd in (["systemctl", "--user", "status", unit, "--no-pager", "--full", "--lines=0"],
-                ["journalctl", "--user", "-u", unit, "-n", "50", "--no-pager"]):
+    commands = [["systemctl", "--user", "status", unit, "--no-pager", "--full", "--lines=0"]]
+    log_path = home / "fleet-service.log" if home is not None else None
+    if log_path is not None and log_path.is_file() and not log_path.is_symlink():
+        try:
+            with log_path.open("rb") as stream:
+                stream.seek(max(0, log_path.stat().st_size - 65536))
+                tail = stream.read().decode("utf-8", errors="replace").strip()
+            if tail:
+                blocks.append("User-owned service log (tail):\n" + tail)
+        except OSError as exc:
+            blocks.append(f"Could not read local service log: {exc}")
+    else:
+        # Compatibility with an older service created before file logging.
+        commands.append(["journalctl", "--user", "-u", unit, "-n", "50", "--no-pager"])
+    for cmd in commands:
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
             detail = (result.stdout + "\n" + result.stderr).strip()
@@ -951,15 +969,16 @@ def persistent_service_failure(unit, reason):
                 blocks.append(detail)
         except (OSError, subprocess.TimeoutExpired) as exc:
             blocks.append(f"Could not collect {cmd[0]} diagnostics: {exc}")
-    blocks.append(f"Full log: journalctl --user -u {unit} --no-pager")
+    blocks.append(f"Full user-owned log: {log_path}" if log_path is not None else
+                  f"Legacy journal log (if accessible): journalctl --user -u {unit} --no-pager")
     return RuntimeError("\n".join(blocks))
 
 
-def systemd_service_state(ctl, unit):
+def systemd_service_state(ctl, unit, home=None):
     result = ctl("show", unit, "--property=MainPID,ActiveState,SubState,Result", check=False)
     if result.returncode:
         raise persistent_service_failure(unit, "Could not inspect persistent fleet state: "
-                                         + (result.stderr.strip() or result.stdout.strip()))
+                                         + (result.stderr.strip() or result.stdout.strip()), home)
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
@@ -994,6 +1013,10 @@ def refresh_managed_goal_budget(home, owner, source):
 
 def launch_persistent(args, argv):
     """Start a boot-enabled user service, then attach a disposable frontend."""
+    if os.environ.get("SLURM_JOB_ID") or os.environ.get("SLURM_JOBID"):
+        raise RuntimeError("A systemd user service can outlive or escape a Slurm GPU allocation. "
+                           "Run without --persistent inside the allocated job; reuse --fleet-home to preserve sessions. "
+                           "Do not launch fleet processes outside your scheduler allocation.")
     ensure_user_systemd()
     def ctl(*parts, check=True):
         result = subprocess.run(["systemctl", "--user", *parts], check=False,
@@ -1024,7 +1047,7 @@ def launch_persistent(args, argv):
     attach_only = getattr(args, "attach", False)
     if path.is_symlink():
         raise RuntimeError(f"Refusing symlinked service unit: {path}")
-    state = systemd_service_state(ctl, unit)
+    state = systemd_service_state(ctl, unit, home)
     running = state.get("ActiveState") in ("active", "activating", "reloading")
     if state.get("ActiveState") == "deactivating":
         raise RuntimeError(f"Fleet is stopping: {unit}. Wait for it to stop before launching.")
@@ -1041,6 +1064,16 @@ def launch_persistent(args, argv):
         print(f"Attaching to existing persistent fleet: {unit}", flush=True)
     elif attach_only:
         raise RuntimeError(f"No running persistent fleet at {home}; launch it normally first.")
+    log_path = home / "fleet-service.log"
+    if not attach_only:
+        fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise RuntimeError(f"Unsafe service log: {log_path}")
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     content = None if attach_only else persistent_unit(home, argv, Path.cwd(), os.environ)
     if not attach_only and (not path.exists() or path.read_text() != content):
         fd, tmp = tempfile.mkstemp(prefix=".pushbutton-unit-", dir=unit_dir)
@@ -1055,29 +1088,28 @@ def launch_persistent(args, argv):
         ctl("daemon-reload")
         # A deliberate relaunch after a failed start should not inherit the old
         # restart-rate counter. Never reset or restart a healthy running service.
-        state = systemd_service_state(ctl, unit)
+        state = systemd_service_state(ctl, unit, home)
         if state.get("ActiveState") == "failed":
             ctl("reset-failed", unit)
         try:
             ctl("enable", "--now", unit)
         except RuntimeError as exc:
-            raise persistent_service_failure(unit, str(exc)) from exc
+            raise persistent_service_failure(unit, str(exc), home) from exc
     print(f"Persistent fleet: {home}\nService: {unit}\n"
-          f"Logs: journalctl --user -u {unit} -f\n"
+          f"Logs: {log_path}\n"
           f"Stop: systemctl --user disable --now {unit}\n"
-          "For logout/reboot operation ensure user lingering is enabled: "
-          'sudo loginctl enable-linger "$USER"', flush=True)
+          "Logout/reboot survival depends on the host user-service policy; no administrative changes are attempted.", flush=True)
 
     # A PID-tagged ready record is produced only after native gateway discovery.
     ready = home / ".fleet-ready"
     deadline = time.monotonic() + 3600
     while time.monotonic() < deadline:
-        fields = systemd_service_state(ctl, unit)
+        fields = systemd_service_state(ctl, unit, home)
         if fields.get("ActiveState") in ("failed", "inactive"):
             raise persistent_service_failure(unit, "Fleet service stopped "
                                              f"(state={fields.get('ActiveState')}, "
                                              f"substate={fields.get('SubState')}, "
-                                             f"result={fields.get('Result')}).")
+                                             f"result={fields.get('Result')}).", home)
         try:
             data = json.loads(ready.read_text())
             if fields.get("ActiveState") == "active" and str(data["pid"]) == fields.get("MainPID"):
@@ -1086,7 +1118,7 @@ def launch_persistent(args, argv):
             pass
         time.sleep(2)
     else:
-        raise persistent_service_failure(unit, "Fleet not ready (service left running).")
+        raise persistent_service_failure(unit, "Fleet not ready (service left running).", home)
     owner = Path(data["owner"])
     source = Path(data["source"])
     refresh_managed_goal_budget(home, owner, source)
