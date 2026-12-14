@@ -64,6 +64,11 @@ pb_own_checkout() {
     pb_usable_checkout "$1"
 }
 pb_require_git() {
+    git --version >/dev/null 2>&1 && return 0
+    if ! [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]]; then
+        printf '%s\n' '[pushbutton] git is required; load or install Git in your user environment and rerun.' >&2
+        return 1
+    fi
     if [[ "$(uname -s)" == Darwin ]]; then
         if ! git --version >/dev/null 2>&1; then
             if command -v brew >/dev/null 2>&1; then brew install git || return 1
