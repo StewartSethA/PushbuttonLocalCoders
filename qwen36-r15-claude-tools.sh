@@ -9,7 +9,7 @@ SCRIPT_REVISION="2026-07-30-r15-claude-tools"
 ROOT="$(pwd -P)"
 MODEL_SIZE="${MODEL_SIZE:-35b}"
 TASK="${TASK:-help}"
-USE_SYSTEM_DOCKER="${USE_SYSTEM_DOCKER:-0}"
+USE_SYSTEM_DOCKER="${USE_SYSTEM_DOCKER:-1}"
 ALLOW_LOW_SPACE="${ALLOW_LOW_SPACE:-0}"
 MIN_FREE_GB="${MIN_FREE_GB:-80}"
 
@@ -132,10 +132,12 @@ fi
 llama_file() { printf '%s-%s.gguf' "$LLAMA_PREFIX" "$1"; }
 
 docker_cmd() {
+  local -a elevate=()
+  if [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]]; then elevate=(sudo); fi
   if [ "$USE_SYSTEM_DOCKER" = "1" ]; then
-    sudo env HOME="$LOCAL_HOME" TMPDIR="$LOCAL_TMP" DOCKER_CONFIG="$DOCKER_CONFIG" docker "$@"
+    "${elevate[@]}" env HOME="$LOCAL_HOME" TMPDIR="$LOCAL_TMP" DOCKER_CONFIG="$DOCKER_CONFIG" docker "$@"
   else
-    sudo env HOME="$LOCAL_HOME" TMPDIR="$LOCAL_TMP" DOCKER_CONFIG="$DOCKER_CONFIG" DOCKER_HOST="$LOCAL_DOCKER_HOST" docker "$@"
+    "${elevate[@]}" env HOME="$LOCAL_HOME" TMPDIR="$LOCAL_TMP" DOCKER_CONFIG="$DOCKER_CONFIG" DOCKER_HOST="$LOCAL_DOCKER_HOST" docker "$@"
   fi
 }
 
@@ -168,6 +170,7 @@ check_space() {
 start_local_docker() {
   if docker_cmd info >/dev/null 2>&1; then return 0; fi
   [ "$USE_SYSTEM_DOCKER" = "1" ] && { warn "System Docker is unavailable."; return 1; }
+  [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]] || { warn "No accessible Docker daemon; configure a user-accessible daemon. Starting a privileged daemon requires explicit opt-in."; return 1; }
   local runtime ready=0
   runtime="$(command -v nvidia-container-runtime 2>/dev/null)"
   rm -f "$LOCAL_DOCKER_SOCKET" "$LOCAL_DOCKER/dockerd.pid" 2>/dev/null
