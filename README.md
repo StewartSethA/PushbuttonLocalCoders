@@ -18,9 +18,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocal
 bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-hermes-local.sh) --ollama-fleet qwen4 --context auto --mtp 3 --approval-slots 2 --approval-context 65536 --fleet-home "$HOME/.local/state/pushbutton/hermes-main" --persistent --tui
 ```
 
-Each command downloads the current installer, refreshes the managed checkout, installs user-local launchers, and runs the frontend. Run in an interactive Bash terminal from your project directory. Process substitution keeps the terminal available to the interactive frontend. No `--system` flag is needed; launchers are installed in `~/.local/bin`. Load required host dependencies and GPU drivers through your site's environment before running on shared machines. Older installer revisions may still try privileged provisioning when prerequisites are missing; never authorize that on a restricted host.
+Each command downloads the current installer, refreshes the managed checkout, installs user-local launchers, and runs the frontend. Run in an interactive Bash terminal from your project directory. Process substitution keeps the terminal available to the interactive frontend. No `--system` flag is needed; launchers are installed in `~/.local/bin`. Load required host dependencies and GPU drivers through your site's environment before running on shared machines. Default Pushbutton installation never invokes privileged package managers or elevation. Missing required host tools are reported; optional download helpers fall back without elevation. Explicit system-wide installation is a separate opt-in, not needed for any quickstart.
 
-The Hermes command selects up to 16 eligible visible GPUs, subject to the free-VRAM preflight, using one dedicated approval GPU and the rest for coding. It explicitly enables MTP depth 3, two approval slots, 65536-token approval context, automatic coding context, the TUI, and the stable persistent fleet home. It starts a fleet if absent or attaches to the existing fleet without restarting it; differing settings require a deliberate restart. The dedicated approval configuration requires at least two fitting GPUs. For a single GPU omit `--approval-context 65536` to share the coding context. Persistent mode requires a working systemd user manager and permission to retain the allocated GPUs; on scheduler-managed clusters run within your allocation and omit `--persistent` if user services cannot safely remain within that allocation.
+The Hermes command selects up to 16 eligible visible GPUs, subject to the free-VRAM preflight, using one dedicated approval GPU and the rest for coding. It explicitly enables MTP depth 3, two approval slots, 65536-token approval context, automatic coding context, the TUI, and the stable persistent fleet home. It starts a fleet if absent or attaches to the existing fleet without restarting it; differing settings require a deliberate restart. The dedicated approval configuration requires at least two fitting GPUs. For a single GPU omit `--approval-context 65536` to share the coding context. Persistent mode requires a working systemd user manager and permission to retain the allocated GPUs; on Slurm clusters, run within your allocated GPU job and omit `--persistent` (the launcher refuses to start a systemd user service inside a Slurm job). Keep the same `--fleet-home` for saved sessions, but compute cannot persist past the job's allocation. On BYU's 16 GB T4s use a smaller supported model and context, rather than the Qwen4 fleet preset.
 
 To add the installed commands to the current shell:
 
@@ -251,8 +251,7 @@ from a separate shell, set both HERMES_HOME and HERMES_KANBAN_HOME to the
 printed fleet home and run hermes kanban list.
 
 The launcher prints the exact systemd service name and log/stop commands.
-Enable lingering once if the service must run after logout or start at boot:
-sudo loginctl enable-linger "$USER". To stop and disable it, use the printed
+The supervisor's stdout/stderr are appended to the private `fleet-service.log` inside the fleet home (mode 0600); journal access is not required. Logout/reboot survival depends on host user-service policy. To stop and disable it, use the printed
 systemctl --user disable --now command. The persistent supervisor restarts an exited gateway without rebuilding
 the inference fleet. An exited Ollama daemon is removed from coding
 routing until its individual restart and inference probe succeed; healthy
@@ -263,9 +262,7 @@ model hang is promised. Operator-configured
 permissions and smart approvals are retained; blocked cards may need attention.
 SSH/tmux shells with missing or stale user-manager environment are retried
 against the current user's private /run/user/UID sockets. If no user manager
-is available, the launcher reports the real systemctl diagnostic. On hosts
-where permitted, run sudo loginctl enable-linger "$USER" once and reconnect
-or retry. The launcher never elevates privileges or creates a fake user bus.
+is available, the launcher reports the real systemctl diagnostic. No administrative access is needed or attempted. Run a foreground fleet in an authorized GPU allocation if user services are unavailable. The launcher never elevates privileges or creates a fake user bus.
 
 A current Hermes version with gateway attach and --external-supervisor is
 required. Do not start a second gateway against this board.
