@@ -126,16 +126,19 @@ def ensure_repo(name: str, url: str, ref: str = "main") -> pathlib.Path:
 
 
 def docker_prefix() -> list[str]:
+    allow_system = os.environ.get("PUSHBUTTON_ALLOW_SYSTEM_INSTALL") == "1"
     if DRY:
-        return ["sudo", "docker"]
-    probes = (["docker", "info"], ["sudo", "docker", "info"])
+        return ["sudo", "docker"] if allow_system else ["docker"]
+    probes = [["docker", "info"]]
+    if allow_system:
+        probes.append(["sudo", "docker", "info"])
     for probe in probes:
         try:
             subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
             return probe[:-1]
         except Exception:
             pass
-    raise SystemExit("Docker is required for this backend; install Docker + NVIDIA Container Toolkit (sudo docker is supported)")
+    raise SystemExit("Docker is required for this backend; use an accessible Docker daemon with NVIDIA Container Toolkit. Elevated Docker is opt-in via PUSHBUTTON_ALLOW_SYSTEM_INSTALL=1.")
 
 
 def ensure_hf() -> pathlib.Path:
