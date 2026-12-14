@@ -28,3 +28,33 @@ jobs:
           python3 -m py_compile upstream/gateway/session_authority.py upstream/gateway/session_automation.py upstream/persistence/sqlite/authority/_admission_store.py upstream/persistence/authority/pushbutton_queue_policy.py upstream/tests/gateway/test_pushbutton_queue_policy.py
       - name: Stress scheduling and bounded batch policy
         run: python3 tests/hermes_queue_policy_check.py upstream
+  upstream-ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: f53fea45ee6e5a74cd44d80b1ee448a0a74877dd
+          path: upstream
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.12.13'
+          enable-cache: false
+      - name: Apply to isolated upstream and install locked test environment
+        working-directory: upstream
+        run: |
+          git apply --check "$GITHUB_WORKSPACE/patches/hermes-operator-queue.patch"
+          git apply "$GITHUB_WORKSPACE/patches/hermes-operator-queue.patch"
+          uv sync --locked --python 3.14 --group dev --extra all
+      - name: Real admission ledger and queue regressions
+        working-directory: upstream
+        env:
+          OPENAI_API_KEY: ''
+          OPENROUTER_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          uv run --no-sync python -m pytest -q tests/gateway/test_pushbutton_queue_policy.py
+          uv run --no-sync python -m pytest -q tests/gateway/test_admission_queue_cap.py
+          uv run --no-sync python -m pytest -q tests/gateway/test_goal_continuation_drain.py

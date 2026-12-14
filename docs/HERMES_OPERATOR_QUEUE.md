@@ -12,7 +12,7 @@ The patch is not installed automatically. Do not patch a production checkout or 
     git -C /tmp/hermes-queue-test apply "$PWD/patches/hermes-operator-queue.patch"
     python3 tests/hermes_queue_policy_check.py /tmp/hermes-queue-test
 
-Then run the patched upstream tests/gateway/test_pushbutton_queue_policy.py in the upstream pytest environment alongside the existing admission cap, queue hold and continuation tests. The included CI performs a source application and dependency-free stress test. A source-compatible application to a different installed commit is not evidence of full compatibility.
+Then run the patched upstream tests/gateway/test_pushbutton_queue_policy.py in the upstream pytest environment alongside the existing admission cap, queue hold and continuation tests. The included CI performs source application, dependency-free stress tests and a separate upstream ledger regression job using the locked Hermes test environment. A source-compatible application to a different installed commit is not evidence of full compatibility.
 
 ## Deployment and rollback
 
