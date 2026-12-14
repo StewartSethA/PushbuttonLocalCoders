@@ -1,5 +1,7 @@
 curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install.sh | bash
 
+**Rootless by default.** Installers, automatic dependency provisioning, and backend selection do not invoke `sudo` by default. Use existing host tools or load site modules; missing required host prerequisites are reported, and optional aria2 downloads fall back to sequential downloads. Install launchers under `~/.local/bin` (the default). `--system` explicitly opts into a system-wide launcher only. Set `PUSHBUTTON_ALLOW_SYSTEM_INSTALL=1` only if you intentionally authorize privileged package installation or Docker operations. The legacy Qwen 3.8 scripts also accept `AUTO_DEPS=1` for explicit package installation. On shared clusters, leave these options disabled and use site-provided drivers and dependencies.
+
 # Pushbutton Local Coders
 
 > **Pick local models. Pushbutton handles the hardware and frontend.**
