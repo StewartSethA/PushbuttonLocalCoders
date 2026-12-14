@@ -504,7 +504,7 @@ capture_dimm_inventory() {
             source="dmidecode"
         elif [ "$(id -u)" -eq 0 ] && dmidecode --type 17 > "$raw" 2>/dev/null; then
             source="dmidecode-root"
-        elif have sudo && sudo -n dmidecode --type 17 > "$raw" 2>/dev/null; then
+        elif [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]] && have sudo && sudo -n dmidecode --type 17 > "$raw" 2>/dev/null; then
             source="sudo-n-dmidecode"
         fi
     fi
@@ -827,7 +827,7 @@ run_memory_profile() {
         cat "$bw" >&2
     fi
     if [ "$dmi_source" = "unavailable" ] || [ "$dmi_source" = "lshw-raw-only" ] || [ -z "$dmi_source" ]; then
-        warn "per-DIMM SMBIOS details unavailable. For slot/part/rank data, run 'sudo -v' once before the script; it will then use sudo -n dmidecode without prompting."
+        warn "per-DIMM SMBIOS details unavailable. Privileged probing is disabled by default."
     fi
     printf 'memory_profile=%s\nmemory_dimms=%s\nmemory_bandwidth=%s\n' "$summary" "$dimms" "$bw" >&2
 }
@@ -839,6 +839,7 @@ install_deps() {
     [ "$missing" -eq 0 ] && return 0
     [ "$DRY_RUN" -eq 1 ] && { info "Would install build dependencies"; return 0; }
 
+    [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]] || { err "Missing build prerequisites; load site modules or install tools in your user environment."; return 1; }
     info "Installing build dependencies"
     local SUDO=""
     if [ "$(id -u)" -ne 0 ]; then
@@ -1218,7 +1219,7 @@ if [ "$BACKEND" = "cpu" ]; then
         auto|off) CPU_BLAS_EFFECTIVE="off" ;;
     esac
 
-    if [ "$CPU_ABLATIONS" = "auto" ] && ! { have pkg-config && { pkg-config --exists openblas 2>/dev/null || pkg-config --exists openblas64 2>/dev/null; }; }; then
+    if [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]] && [ "$CPU_ABLATIONS" = "auto" ] && ! { have pkg-config && { pkg-config --exists openblas 2>/dev/null || pkg-config --exists openblas64 2>/dev/null; }; }; then
         # WALL ~1-3m first CPU run only: install the small dev package so the OpenBLAS ablation is real.
         wall_est "~1-3 min first CPU run only" "install OpenBLAS development package for PP ablation"
         SUDO_OB=""
