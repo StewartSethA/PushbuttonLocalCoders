@@ -1,5 +1,7 @@
 # `claude-local`: local multi-model Claude Code harness
 
+**Rootless by default.** Installers, automatic dependency provisioning, and backend selection do not invoke `sudo` by default. Use existing host tools or load site modules; missing required host prerequisites are reported, and optional aria2 downloads fall back to sequential downloads. Install launchers under `~/.local/bin` (the default). `--system` explicitly opts into a system-wide launcher only. Set `PUSHBUTTON_ALLOW_SYSTEM_INSTALL=1` only if you intentionally authorize privileged package installation or Docker operations. The legacy Qwen 3.8 scripts also accept `AUTO_DEPS=1` for explicit package installation. On shared clusters, leave these options disabled and use site-provided drivers and dependencies.
+
 `claude-local` runs the normal Claude Code CLI while routing every model request to local `llama-server` instances. It is designed for mixed NVIDIA workstations and servers where model quality, long context, and interactive latency matter more than choosing a GGUF by hand.
 
 ## Install

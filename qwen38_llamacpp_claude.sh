@@ -32,7 +32,7 @@
 #   COMPACT_WINDOW=180000  Claude Code effective auto-compaction capacity
 #   COMPACT_PCT=85         secondary early-trigger hint
 #   BENCH_REPS=3
-#   AUTO_DEPS=1            attempt distro package install for ordinary build tools
+#   AUTO_DEPS=1            explicitly opt in to distro package installation (default 0)
 #   CUDA_HOME=/usr/local/cuda-12.9
 #
 # Deliberately NOT using `set -euo pipefail`: failures are checked at the operation where
@@ -64,7 +64,7 @@ REASONING_EFFORT="${REASONING_EFFORT:-medium}"
 INSTANCE="${INSTANCE:-main}"
 PORT="${PORT:-8080}"
 HOST="${HOST:-127.0.0.1}"
-AUTO_DEPS="${AUTO_DEPS:-1}"
+AUTO_DEPS="${AUTO_DEPS:-${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}}"
 BENCH_REPS="${BENCH_REPS:-3}"
 COMPACT_WINDOW="${COMPACT_WINDOW:-180000}"
 COMPACT_PCT="${COMPACT_PCT:-85}"

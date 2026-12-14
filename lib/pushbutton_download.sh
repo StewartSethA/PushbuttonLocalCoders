@@ -10,7 +10,7 @@ _pushbutton_download_work() {
 ensure_aria2c() {
     if [[ -z "${_PUSHBUTTON_ARIA_CHECKED:-}" ]]; then
         _PUSHBUTTON_ARIA_CHECKED=1
-        if ! command -v aria2c >/dev/null 2>&1 && [[ "$(uname -s)" == Linux ]] && command -v timeout >/dev/null 2>&1; then
+        if [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]] && ! command -v aria2c >/dev/null 2>&1 && [[ "$(uname -s)" == Linux ]] && command -v timeout >/dev/null 2>&1; then
             local -a elevate=()
             if [[ $EUID -ne 0 ]]; then elevate=(sudo -n); fi
             if command -v apt-get >/dev/null 2>&1; then

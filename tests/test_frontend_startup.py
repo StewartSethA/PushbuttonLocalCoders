@@ -83,6 +83,21 @@ CAPTURE="$STATE_DIR/capture"
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
+    def test_missing_base_dependencies_do_not_elevate(self):
+        for frontend in ("claude-local", "hermes-local"):
+            with self.subTest(frontend=frontend):
+                script = shell_function(frontend, "install_base_deps") + """
+unset PUSHBUTTON_ALLOW_SYSTEM_INSTALL
+base_deps_missing() { echo cmake; }
+die() { echo "$*" >&2; exit 1; }
+sudo() { echo unexpected-elevation >&2; exit 99; }
+install_base_deps
+"""
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("cmake", result.stderr)
+                self.assertNotIn("unexpected-elevation", result.stderr)
+
     def test_hermes_qwen4_bypasses_old_cuda_cache(self):
         plan = json.loads(self.plan.read_text())
         plan["servers"][0]["model"] = "qwen4:35b-a3b"

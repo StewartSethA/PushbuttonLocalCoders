@@ -37,6 +37,16 @@ class BackendUpgradeTests(unittest.TestCase):
             backend.serve(runtime, model, [0], 20880, context, profile)
         return execute.call_args.args[0]
 
+    def test_docker_does_not_elevate_by_default(self):
+        with mock.patch.dict(backend.os.environ, {"PUSHBUTTON_ALLOW_SYSTEM_INSTALL": "0"}):
+            self.assertEqual(backend.docker_prefix(), ["docker"])
+            with mock.patch.object(backend, "DRY", False), mock.patch.object(
+                    backend.subprocess, "run", side_effect=OSError("unavailable")) as run:
+                with self.assertRaises(SystemExit):
+                    backend.docker_prefix()
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[0], ["docker", "info"])
+
     def test_prepare_downloads_exact_model_from_pinned_source(self):
         for model, expected in backend.NINFER_MODELS.items():
             with self.subTest(model=model), mock.patch.object(backend, "ensure_repo", return_value=self.path) as repo, mock.patch.object(backend, "run") as run:

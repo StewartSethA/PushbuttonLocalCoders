@@ -43,6 +43,22 @@ class BootstrapTests(unittest.TestCase):
         for name in INSTALLERS:
             self.assertEqual(block(name), block("install.sh"), name)
 
+    def test_missing_git_never_elevates_by_default(self):
+        for installer in INSTALLERS:
+            with self.subTest(installer=installer):
+                script = block(installer) + """
+unset PUSHBUTTON_ALLOW_SYSTEM_INSTALL
+git() { return 127; }
+sudo() { echo unexpected-elevation >&2; return 99; }
+apt-get() { echo unexpected-package-manager >&2; return 99; }
+dnf() { echo unexpected-package-manager >&2; return 99; }
+pb_require_git
+"""
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("git is required", result.stderr)
+                self.assertNotIn("unexpected-", result.stderr)
+
     def test_fresh_then_existing_state(self):
         self.install.mkdir()
         state = self.install / "claude-local"

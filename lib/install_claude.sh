@@ -56,6 +56,11 @@ install_claude_cli() {
 
 install_nodejs() {
     local os="$1"
+    command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && return 0
+    if ! [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]]; then
+        tui_warn "Node.js/npm missing; load a site module or install them in your user environment."
+        return 1
+    fi
     case "$os" in
         linux)
             if command -v apt-get &>/dev/null; then

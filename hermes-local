@@ -129,6 +129,7 @@ install_base_deps() {
     local before after
     before="$(base_deps_missing)"
     [[ -z "$before" ]] && return 0
+    [[ "${PUSHBUTTON_ALLOW_SYSTEM_INSTALL:-0}" == 1 ]] || die "Missing host prerequisites: $(printf '%s' "$before" | tr '\n' ' '). Load site modules or install them in your user environment and rerun."
     say "Installing missing build/runtime dependencies..."
     if have_cmd apt-get; then
         apt_update_best_effort
