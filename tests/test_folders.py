@@ -685,7 +685,9 @@ import json, os, pathlib, shutil, sys
 args = sys.argv[1:]
 with open(os.environ["GIT_LOG"], "a") as stream:
     stream.write(json.dumps(args) + "\\n")
-if args[0] == "clone":
+if args == ["--version"]:
+    print("git version 2.40.0")
+elif args[0] == "clone":
     shutil.copytree(os.environ["FIXTURE_REPO"], args[-1])
 elif args[0] != "-C":
     sys.exit("unexpected git invocation")
