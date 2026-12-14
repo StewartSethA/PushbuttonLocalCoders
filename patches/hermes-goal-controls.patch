@@ -168,7 +168,7 @@ diff --git a/tests/hermes_cli/test_pushbutton_goal_controls.py b/tests/hermes_cl
 new file mode 100644
 --- /dev/null
 +++ b/tests/hermes_cli/test_pushbutton_goal_controls.py
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,107 @@
 +"""Regression tests for explicit budgets and productive delegation waits."""
 +import pytest
 +
@@ -251,3 +251,28 @@ new file mode 100644
 +    mgr.set("research")
 +    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("blocked", "blocked", False, None, False))
 +    assert mgr.evaluate_after_turn("blocked", active_delegations=1)["status"] == "paused"
++
++def test_slow_judge_cannot_overwrite_updated_budget(hermes_home):
++    original = goals.GoalManager("race", default_max_turns=20)
++    original.set("same objective")
++    operator = goals.GoalManager("race")
++    with original.unless_replaced():
++        assert not command(operator, "budget 1000000").error
++        original.state.turns_used += 1
++        original._save()
++        assert original.superseded
++    persisted = goals.GoalManager("race").state
++    assert persisted.max_turns == 1000000
++    assert persisted.goal == "same objective"
++
++
++def test_budget_cas_rejects_stale_operator(hermes_home):
++    original = goals.GoalManager("cas", default_max_turns=20)
++    original.set("same objective")
++    stale = goals.GoalManager("cas")
++    original.state.turns_used = 3
++    original._save()
++    assert command(stale, "budget 1000000").error
++    assert stale.state.turns_used == 3
++    assert not command(stale, "budget 1000000").error
++    assert goals.GoalManager("cas").state.turns_used == 3
