@@ -1,6 +1,15 @@
 # Experimental Hermes operator queue patch
 
-This opt-in patch targets Hermes upstream commit f53fea45ee6e5a74cd44d80b1ee448a0a74877dd. It changes the gateway's shared admission scheduler and SQLite claim together, reserves eight slots for non-automation inputs, folds adjacent anonymous local Kanban results using the existing transaction, and suppresses exactly equivalent already-queued anonymous local goal continuations. Every fifth execution generation serves the FIFO head. Diagnostic/nonroutine rows are barriers, not dropped or overtaken. Operator priority is based on authority-assigned uid/sid/messaging principals, not on prompt text. The existing execution fences, explicit stop hold and unknown-execution guards remain in force.
+This opt-in patch supports two exact Hermes upstream commits:
+
+| Hermes revision | Patch |
+| --- | --- |
+| `f53fea45ee6e5a74cd44d80b1ee448a0a74877dd` | `patches/hermes-operator-queue.patch` |
+| `0d1146454c1f98757ec420f14ab480c29dc8367e` (candlelight installation) | `patches/hermes-operator-queue-0d114645.patch` |
+
+The installed revision uses the older synchronous persistence API via `asyncio.to_thread` for admission preflight. Its dedicated patch uses the same API rather than the newer awaitable repository methods. The other production patch hunks are identical. Both revisions run the isolated and upstream-ledger CI jobs. Select the exact revision; never use a fuzzy apply or replace a locally modified production source file.
+
+The policy changes the gateway's shared admission scheduler and SQLite claim together, reserves eight slots for non-automation inputs, folds adjacent anonymous local Kanban results using the existing transaction, and suppresses exactly equivalent already-queued anonymous local goal continuations. Every fifth execution generation serves the FIFO head. Diagnostic/nonroutine rows are barriers, not dropped or overtaken. Operator priority is based on authority-assigned uid/sid/messaging principals, not on prompt text. The existing execution fences, explicit stop hold and unknown-execution guards remain in force.
 
 The patch is not installed automatically. Do not patch a production checkout or restart a running gateway until the isolated tests pass and the installed revision is checked. It makes no schema changes. It does not rewrite or cancel existing queued human input.
 
@@ -13,6 +22,8 @@ The patch is not installed automatically. Do not patch a production checkout or 
     python3 tests/hermes_queue_policy_check.py /tmp/hermes-queue-test
 
 Then run the patched upstream tests/gateway/test_pushbutton_queue_policy.py in the upstream pytest environment alongside the existing admission cap, queue hold and continuation tests. The included CI performs source application, dependency-free stress tests and a separate upstream ledger regression job using the locked Hermes test environment. A source-compatible application to a different installed commit is not evidence of full compatibility.
+
+For candlelight, substitute the installed revision and the matching suffixed patch path in the commands above. The local `hermes_cli/goals/manager.py` budget repair is outside both patches and must remain intact.
 
 ## Deployment and rollback
 
