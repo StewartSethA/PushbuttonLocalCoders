@@ -1,0 +1,30 @@
+name: Hermes operator queue patch
+on:
+  push:
+    paths:
+      - 'patches/hermes-operator-queue.patch'
+      - 'tests/hermes_queue_policy_check.py'
+      - '.github/workflows/hermes-operator-queue.yml'
+  pull_request:
+    paths:
+      - 'patches/hermes-operator-queue.patch'
+      - 'tests/hermes_queue_policy_check.py'
+      - '.github/workflows/hermes-operator-queue.yml'
+  workflow_dispatch:
+jobs:
+  isolated-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: f53fea45ee6e5a74cd44d80b1ee448a0a74877dd
+          path: upstream
+      - name: Apply and compile in isolated checkout
+        run: |
+          git -C upstream apply --check "$PWD/patches/hermes-operator-queue.patch"
+          git -C upstream apply "$PWD/patches/hermes-operator-queue.patch"
+          python3 -m py_compile upstream/gateway/session_authority.py upstream/gateway/session_automation.py upstream/persistence/sqlite/authority/_admission_store.py upstream/persistence/authority/pushbutton_queue_policy.py upstream/tests/gateway/test_pushbutton_queue_policy.py
+      - name: Stress scheduling and bounded batch policy
+        run: python3 tests/hermes_queue_policy_check.py upstream
