@@ -450,17 +450,26 @@ def ensure_hermes():
     print("Hermes Agent missing; installing official CLI non-interactively as the current user.", flush=True)
     if not shutil.which("curl") or not shutil.which("bash"):
         raise RuntimeError("Hermes Agent installation requires curl and bash.")
-    # Official non-interactive installation does not ask for a sudo password
-    # or provider credentials. A missing system library may still require an
-    # administrator; do not start the GPU fleet if the installer fails.
+    # Upstream noninteractive mode can still probe elevated privileges. Block
+    # PATH-based elevation during installation unless explicitly authorized.
+    # This is an installer guard, not a sandbox for arbitrary upstream code.
     with tempfile.TemporaryDirectory(prefix="pushbutton-hermes-install-") as tmp:
         installer = Path(tmp) / "install.sh"
         subprocess.run(["curl", "-fsSL", "--retry", "2",
                         "https://hermes-agent.nousresearch.com/install.sh",
                         "-o", str(installer)], check=True, stdin=subprocess.DEVNULL)
+        install_env = dict(os.environ)
+        if install_env.get("PUSHBUTTON_ALLOW_SYSTEM_INSTALL") != "1":
+            guard = Path(tmp) / "no-elevation"
+            guard.mkdir(mode=0o700)
+            for name in ("sudo", "doas", "pkexec", "su"):
+                blocker = guard / name
+                blocker.write_text("#!/bin/sh\nexit 126\n")
+                blocker.chmod(0o700)
+            install_env["PATH"] = str(guard) + os.pathsep + install_env.get("PATH", "")
         subprocess.run(["bash", str(installer), "--non-interactive",
                         "--skip-browser", "--skip-computer-use", "--no-gateway-service"],
-                       check=True, stdin=subprocess.DEVNULL)
+                       check=True, stdin=subprocess.DEVNULL, env=install_env)
     executable = shutil.which("hermes")
     if not executable:
         raise RuntimeError("Official Hermes installer finished, but the CLI could not be found in PATH or user install directories.")
