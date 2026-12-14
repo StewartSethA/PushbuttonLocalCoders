@@ -280,6 +280,27 @@ class FleetTest(unittest.TestCase):
             self.assertEqual(run.call_args_list[1].args[0][:4],
                              ["journalctl", "--user", "-u", "pushbutton-test.service"])
 
+    def test_persistent_failure_reads_private_log_without_journal(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "fleet-service.log").write_text("No fitting GPU allocation\n")
+            with patch.object(fleet.subprocess, "run", return_value=SimpleNamespace(
+                    stdout="Active: failed", stderr="")) as run:
+                error = fleet.persistent_service_failure("test.service", "Fleet stopped", home)
+                self.assertIn("No fitting GPU allocation", str(error))
+                self.assertIn(str(home / "fleet-service.log"), str(error))
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0][0], "systemctl")
+
+    def test_persistent_service_refuses_slurm_allocation(self):
+        from types import SimpleNamespace
+        with patch.dict(os.environ, {"SLURM_JOB_ID": "42"}), \
+             patch.object(fleet, "ensure_user_systemd") as manager:
+            with self.assertRaisesRegex(RuntimeError, "Slurm GPU allocation"):
+                fleet.launch_persistent(SimpleNamespace(), ["--persistent"])
+            manager.assert_not_called()
+
     def test_systemd_state_includes_restart_result(self):
         from types import SimpleNamespace
         def ctl(*args, **kwargs):
@@ -322,6 +343,8 @@ class FleetTest(unittest.TestCase):
                          ["tiny", "--gpus", "8", "--fleet-home", str(home), "--fleet-service"])
         unit = fleet.persistent_unit(home, argv, Path("/tmp/project%name"),
                                     {"PATH": "/bin", "OPENAI_API_KEY": "private-secret"})
+        self.assertIn("StandardOutput=append:/tmp/private fleet/fleet-service.log", unit)
+        self.assertIn("StandardError=inherit", unit)
         self.assertIn("Restart=on-failure", unit)
         self.assertIn("RestartPreventExitStatus=78", unit)
         self.assertIn("WantedBy=default.target", unit)
