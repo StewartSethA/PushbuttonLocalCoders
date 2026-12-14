@@ -1,4 +1,32 @@
-curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install.sh | bash
+# Install & run
+
+**Claude Code (interactive model selector)**
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-claude-local.sh) --select
+```
+
+**Replica-aware coding frontends (Qwen Code, OpenCode, DeepSeek Harness, mini-SWE-agent)**
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-coder-local.sh) --select
+```
+
+**Hermes persistent Qwen4 research fleet (automatic GPU count)**
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-hermes-local.sh) --ollama-fleet qwen4 --context auto --mtp 3 --approval-slots 2 --approval-context 65536 --fleet-home "$HOME/.local/state/pushbutton/hermes-main" --persistent --tui
+```
+
+Each command downloads the current installer, refreshes the managed checkout, installs user-local launchers, and runs the frontend. Run in an interactive Bash terminal from your project directory. Process substitution keeps the terminal available to the interactive frontend. No `--system` flag is needed; launchers are installed in `~/.local/bin`. Load required host dependencies and GPU drivers through your site's environment before running on shared machines. Older installer revisions may still try privileged provisioning when prerequisites are missing; never authorize that on a restricted host.
+
+The Hermes command selects up to 16 eligible visible GPUs, subject to the free-VRAM preflight, using one dedicated approval GPU and the rest for coding. It explicitly enables MTP depth 3, two approval slots, 65536-token approval context, automatic coding context, the TUI, and the stable persistent fleet home. It starts a fleet if absent or attaches to the existing fleet without restarting it; differing settings require a deliberate restart. The dedicated approval configuration requires at least two fitting GPUs. For a single GPU omit `--approval-context 65536` to share the coding context. Persistent mode requires a working systemd user manager and permission to retain the allocated GPUs; on scheduler-managed clusters run within your allocation and omit `--persistent` if user services cannot safely remain within that allocation.
+
+To add the installed commands to the current shell:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
 
 # Pushbutton Local Coders
 
@@ -43,31 +71,6 @@ automatic provisioning. See [RTX 3090 setup, safety and comparison guidance](doc
 
 ---
 
-## Install
-
-Claude Code frontend:
-
-```bash
-curl -fL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-claude-local.sh \
-  | bash -s -- --system
-```
-
-Replica-aware coder frontends (Qwen Code, OpenCode, DeepSeek Harness, mini-SWE-agent):
-
-```bash
-curl -fL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-coder-local.sh \
-  | bash -s -- --system
-```
-
-Hermes Desktop/Bot Mode frontend:
-
-```bash
-curl -fL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-hermes-local.sh \
-  | bash -s -- --system
-```
-
----
-
 ## Hermes with one Ollama model per GPU
 
 From a checkout, run the following on a Linux NVIDIA host with Hermes Agent,
@@ -76,7 +79,7 @@ provisioned automatically if missing; Ollama is checked against the latest stabl
 Hermes setup is non-interactive and skips browser/computer-use downloads and the login gateway service on a fresh install:
 
 ```bash
-./hermes-local --ollama-fleet qwen4 --gpus 16
+./hermes-local --ollama-fleet qwen4 --context auto --mtp 3 --approval-slots 2 --approval-context 65536 --fleet-home "$HOME/.local/state/pushbutton/hermes-main" --persistent --tui
 ```
 
 The installed `hermes-local` command accepts the same arguments. Omit
@@ -144,9 +147,9 @@ stops that group, including remaining inference children. Unrelated servers and
 model files are not touched. If a real port conflict remains, the launcher names
 the exact port. Hard kills of the launcher itself cannot run its cleanup handler.
 
-The multi-GPU launcher starts one single-slot Ollama daemon per card, pulls missing tags
+The multi-GPU launcher starts one Ollama daemon per card (one coding slot per coding GPU and configurable approval concurrency), pulls missing tags
 into the normal Ollama model store, and checks full GPU residency before
-launching Hermes. Context defaults to `auto`: for the default Qwen4 quant, select a common 64K–512K tier using free VRAM and a conservative context-memory estimate; other models default to 64K. Hermes requires at least 64000. Use `--context N` to override (including 1048576, subject to real fit and the preflight threshold; `--min-free-vram-mib 0` disables that estimate). The router prefers an idle replica with the longest exact hashed message prefix, falling back to least-busy rotation. CPU threads default to available CPUs divided by GPU count, capped at eight. Use `--threads N` to override. Optional `--mtp 3` for Qwen4 creates a local manifest referencing the existing GGUF blobs with `draft_num_predict=3` and verifies actual runner flags. MTP remains opt-in until real hardware tests pass; the classifier retains its original model. If the head is missing or startup fails, use `--mtp 0`. Run `python3 lib/hermes_fleet_bench.py --gpus 12` while the fleet is idle for direct-worker throughput and shared-mapping measurements (no extra downloads). Ports are loopback only, starting at 19280, with the router immediately
+launching Hermes. Context defaults to `auto`: for the default Qwen4 quant, select a common 64K–512K tier using free VRAM and a conservative context-memory estimate; other models default to 64K. Hermes requires at least 64000. Use `--context N` to override (including 1048576, subject to real fit and the preflight threshold; `--min-free-vram-mib 0` disables that estimate). The router prefers an idle replica with the longest exact hashed message prefix, falling back to least-busy rotation. CPU threads default to available CPUs divided by GPU count, capped at eight. Use `--threads N` to override. Optional `--mtp 3` for Qwen4 creates a local manifest referencing the existing GGUF blobs with `draft_num_predict=3` and verifies actual runner flags. MTP remains opt-in at the launcher level and is explicitly enabled in the recommended fleet command; the classifier retains its original model. If the head is missing or startup fails, use `--mtp 0`. Run `python3 lib/hermes_fleet_bench.py --gpus 12` while the fleet is idle for direct-worker throughput and shared-mapping measurements (no extra downloads). Ports are loopback only, starting at 19280, with the router immediately
 after the workers. Choose another range with `--port-base`.
 
 For independent dedicated approvals, use `--approval-slots 2 --approval-context 65536` to test two classifier requests in parallel (separate from coding context). Single-GPU mode shares the coding context and exactly two slots. Optional `--batch 1024` or `--batch 2048` sets the Qwen4 prefill batch/ubatch in a derived local manifest and checks runner flags; larger batches can use more GPU memory. Benchmark with `python3 lib/hermes_fleet_bench.py --gpus 16 --prefill-records 1000` while idle, comparing equal workloads. Run `python3 lib/ollama_capability_probe.py --router-port 19296 --tools` or append `--vision` for a vision model. `--worker-port 19280 --long-context 1048576` checks a near-million-token synthetic prompt against a worker already launched at that context; it reports actual prompt tokens and retrieves two boundary keys. This is an opt-in stress test, not a claim of hardware capacity. Neither the tool round trip nor overlap probes certify classifier verdict quality. Optional `--protect-processes` adds conservative `pkill`/`killall` deny globs and requires the installed Hermes `approvals test` dry-run evaluator to confirm both blocks before starting the session. Use repeated `--approval-deny GLOB` for additional operator policy. These string-based rules may overblock harmless text and do not constitute a sandbox; normal smart approvals remain active.
@@ -179,11 +182,11 @@ be resumed or reopened to consume the new configuration.
 Run from the project directory (Linux, systemd user manager):
 
 ```bash
-hermes-local --ollama-fleet qwen4 --gpus 8 --persistent --tui
+hermes-local --ollama-fleet qwen4 --context auto --mtp 3 --approval-slots 2 --approval-context 65536 --fleet-home "$HOME/.local/state/pushbutton/hermes-main" --persistent --tui
 ```
 
 This enables a per-fleet systemd user service, reuses a stable private fleet
-home (default ~/.local/state/pushbutton/hermes-fleets/persistent), starts the
+home (~/.local/state/pushbutton/hermes-main in the recommended command; the implicit default is ~/.local/state/pushbutton/hermes-fleets/persistent), starts the
 GPU router and native Hermes gateway, and initializes Kanban. The existing
 fleet root is the director; seven specialist profiles handle literature,
 theory, implementation, experiments, review, data and replication. They use the
