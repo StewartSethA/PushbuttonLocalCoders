@@ -762,6 +762,19 @@ def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
                          "Inspect existing job state before restarting or retrying work. "
                          "On task completion generate evidence-driven follow-up cards as appropriate. "
                          "Use fresh workers rather than indefinitely extending one conversation.\n")
+    director_marker = "<!-- pushbutton-interactive-director-v1 -->"
+    current = instruction.read_text() if instruction.exists() else ""
+    if director_marker not in current:
+        with instruction.open("a") as stream:
+            stream.write("\n" + director_marker + "\n"
+                         "Treat ordinary user prose as the source of research objectives and updates. "
+                         "For sustained work, persist explicit objectives as root Kanban tasks with "
+                         "acceptance criteria and delegate independent work. Do not set a foreground "
+                         "goal loop just to keep working: the detached board supervisor reviews progress "
+                         "and follow-ups. Respond promptly to human questions and corrections. "
+                         "Record changed constraints on affected cards before returning. "
+                         "Do not automatically retry a side-effectful failed human instruction; "
+                         "reconcile its recorded outcome first.\n")
     elastic_marker = "<!-- pushbutton-elastic-research -->"
     if elastic_marker not in current:
         with instruction.open("a") as stream:
@@ -1294,9 +1307,39 @@ def reconcile_elastic_workers(workers, pool, coding_slots, desired):
         worker.recover_if_needed(pool)
 
 
+def provision_background_supervisor(home, config, env, owner, source, pool):
+    """Use Hermes' native cron store before gateway ownership begins."""
+    if not pool.reserve_director:
+        print("Detached supervisor not provisioned automatically: no independent coding lane.", flush=True)
+        return
+    _, saved, _ = read_fleet_config(home, owner, source)
+    workspace = Path(saved.get("kanban", {}).get("default_workdir", str(Path.cwd()))).expanduser().resolve()
+    if not workspace.is_dir() or workspace in (Path.home(), Path("/")):
+        print("Detached supervisor not provisioned: select a specific project workspace.", flush=True)
+        return
+    if saved.get("kanban", {}).get("auto_subscribe_on_create") is True:
+        print("Explicit Kanban wake subscription preference preserved; review potential duplicate work.", flush=True)
+    from hermes_runtime_python import select_runtime
+    python, launch_env = select_runtime(source, owner, env)
+    script = Path(__file__).with_name("hermes_background_supervisor.py")
+    result = subprocess.run([python, str(script), "--workspace", str(workspace),
+                             "--model", config["model"]["default"],
+                             "--base-url", config["delegation"]["base_url"]],
+                            env=launch_env, stdin=subprocess.DEVNULL, capture_output=True,
+                            text=True, timeout=60, check=True)
+    print("Native detached supervisor: " + result.stdout.strip(), flush=True)
+
+
 def serve_persistent(args, stack, hermes, home, config, env, owner, source, coder_url, workers, pool, coding_slots):
     """Keep model workers and exactly one native gateway under service ownership."""
     setup_kanban_team(hermes, home, config, env, owner, source, coding_slots)
+    try:
+        provision_background_supervisor(home, config, env, owner, source, pool)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        # Existing task execution and the user's control surface should remain
+        # available even when native cron provisioning needs intervention.
+        print(f"Detached supervisor provisioning failed (not active by default): {exc}",
+              file=sys.stderr, flush=True)
     ready = home / ".fleet-ready"
     def clear_ready():
         ready.unlink(missing_ok=True)
