@@ -293,6 +293,33 @@ class FleetTest(unittest.TestCase):
                 run.assert_called_once()
                 self.assertEqual(run.call_args.args[0][0], "systemctl")
 
+    def test_vulkan_refuses_multi_gpu_or_scheduler_mask(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(allow_vulkan=True, gpus=None, mtp=0, model="tiny")
+        for devices, env in (("GPU-a GPU-b", {}), ("GPU-a", {"CUDA_VISIBLE_DEVICES": "0"}),
+                             ("GPU-a", {"SLURM_JOB_ID": "42"})):
+            with self.subTest(devices=devices, env=env), \
+                 patch.dict(os.environ, env, clear=True), \
+                 patch.object(fleet.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+                 patch.object(fleet.subprocess, "check_output", return_value=devices), ExitStack() as stack:
+                with self.assertRaisesRegex(fleet.FleetAllocationError, "unmasked single"):
+                    fleet.run(args, stack)
+
+    def test_vulkan_worker_preserves_residency_gate(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack, \
+             patch.object(fleet.subprocess, "Popen", return_value=Mock(poll=lambda: None)) as popen, \
+             patch.object(fleet, "stop_worker"), \
+             patch.object(fleet, "api", side_effect=[{}, {"models": [{"name": "tiny"}]},
+                                                    {}, {"models": []}]):
+            with self.assertRaisesRegex(RuntimeError, "No GPU-resident model"):
+                fleet.start_worker(stack, "GPU-a", 19280, "tiny", 65536, Path(tmp),
+                                   "ollama", slots=2, allow_vulkan=True)
+            env = popen.call_args.kwargs["env"]
+            self.assertEqual(env["OLLAMA_VULKAN"], "1")
+            self.assertEqual(env["GGML_VK_VISIBLE_DEVICES"], "0")
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
+
     def test_persistent_service_refuses_slurm_allocation(self):
         from types import SimpleNamespace
         with patch.dict(os.environ, {"SLURM_JOB_ID": "42"}), \
