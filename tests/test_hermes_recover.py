@@ -35,6 +35,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(r.listener_and_connections(rows, 12, 19296), (True, 1))
         self.assertEqual(r.listener_and_connections(rows, 123, 19296), (False, 1))
 
+    def test_discovery_without_ready(self):
+        row = 'LISTEN 0 5 127.0.0.1:19296 0.0.0.0:* users:(("python",pid=12,fd=4))'
+        h = dict(status="ok", replicas=13, available_replicas=9, requests=7279,
+                 prefix_affinity_hits=3309)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(r, "socket_rows", return_value=[row]), patch.object(r, "health", return_value=h):
+                self.assertEqual(r.router_port(Path(tmp), pid=12), 19296)
+                self.assertEqual(r.router_port(Path(tmp), 19296, 12), 19296)
+                with self.assertRaises(r.RecoveryError):
+                    r.router_port(Path(tmp), 19295, 12)
+
+    def test_discovery_refuses_ambiguity_and_foreign_listener(self):
+        rows = ['LISTEN 0 5 127.0.0.1:19296 0.0.0.0:* users:(("python",pid=12,fd=4))',
+                'LISTEN 0 5 127.0.0.1:19297 0.0.0.0:* users:(("python",pid=12,fd=5))',
+                'LISTEN 0 5 127.0.0.1:19298 0.0.0.0:* users:(("python",pid=123,fd=4))']
+        h = dict(status="ok", replicas=1, available_replicas=1, requests=0, prefix_affinity_hits=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(r, "socket_rows", return_value=rows), patch.object(r, "health", return_value=h):
+                with self.assertRaises(r.RecoveryError):
+                    r.router_port(Path(tmp), pid=12)
+                with self.assertRaises(r.RecoveryError):
+                    r.router_port(Path(tmp), 19298, 12)
+                self.assertEqual(r.router_port(Path(tmp), 19297, 12), 19297)
+
+    def test_external_gateway_guard(self):
+        with patch.object(r, "fleet_gateway_processes", return_value=[
+            (100, ["/user.slice/fleet.service"]), (101, ["/user.slice/session.scope"]),
+            (102, ["/user.slice/fleet.service/child"])]):
+            self.assertEqual(r.external_gateways(Path("/fleet"), "/user.slice/fleet.service"), [101])
+
     def test_quote(self):
         self.assertEqual(r.systemd_quote("/a b/%"), '"/a b/%%"')
         with self.assertRaises(r.RecoveryError):
