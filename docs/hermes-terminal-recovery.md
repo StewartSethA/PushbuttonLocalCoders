@@ -1,0 +1,31 @@
+# Hermes terminal recovery
+
+This operator utility is independent of model inference. It does not edit the installed source checkout, SQLite state, or running GPU processes during status or prepare. It is intentionally not an autonomous restart watchdog.
+
+```sh
+python3 hermes-recover status
+python3 hermes-recover prepare --baseline YOUR_VERIFIED_LOCAL_COMMIT
+python3 tests/test_hermes_recover.py
+```
+
+The prepared Git commit must contain the capacity and cancellation repairs and both router regression tests. Prepare creates a separate, clean, detached worktree and runs the tests. Do not use a dirty INFRA candidate as the baseline. For the sivri incident, the operator reported commit 91537db2fdd5278263035d08134316ca7655cf7d as the revalidated local baseline; this commit must exist in the host's repository.
+
+## Explicit maintenance only
+
+Pause new admissions and checkpoint all active work (including external jobs), then run:
+
+```sh
+python3 hermes-recover activate --checkpointed
+```
+
+The utility refuses existing router-owned TCP connections unless the operator additionally supplies `--interrupt-active`. That flag explicitly accepts interruption of in-flight requests. A socket snapshot is not an atomic drain barrier. The existing fleet's service owns the GPU workers, so this migration is a real service restart, not a zero-downtime router reload. It preserves the production checkout and writes a private systemd user drop-in pointing at the verified release. It checks the effective ExecStart, rechecks process identity/connections and verifies the fresh router's capacity/cancellation telemetry. It records the previous override and command in a private activation manifest. If restart has begun, it deliberately does not automatically restore or restart potentially broken code. To roll back after a failed activation, select and validate a different known-good release, or inspect the activation manifest and service journal before restoring a previous override manually.
+
+Gateway restart is separate:
+
+```sh
+python3 hermes-recover gateway --checkpointed
+```
+
+This calls the installed Hermes native detached restart if supported; supervisor ownership checks are left to Hermes. Never kill an orphan gateway based on PID alone. A native restart may be pending, and the router health check is not proof that inference or the standing goal recovered. Reattach to the original manager session and verify a successful turn and goal resumption. This command does not install or verify the separate Hermes source patch; that patch must be staged/tested in the Hermes checkout beforehand. No independent router hot-reload, exclusive manager reservation, or automatic standing-goal supervisor is implemented by this utility.
+
+Global overrides (before subcommand): `--fleet-home PATH`, `--repo PATH`, `--router-port PORT`. Default paths match the persistent Pushbutton fleet. Rootless Linux/systemd user service only. No sudo, no process injection, no killing arbitrary processes.
