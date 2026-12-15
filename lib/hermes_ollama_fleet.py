@@ -773,6 +773,8 @@ def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
                          "goal loop just to keep working: the detached board supervisor reviews progress "
                          "and follow-ups. Respond promptly to human questions and corrections. "
                          "Record changed constraints on affected cards before returning. "
+                         "Consult the latest local research digest under $HERMES_HOME/research-share "
+                         "using its LATEST pointer; if configured, consult LATEST_META for peer evidence. "
                          "Do not automatically retry a side-effectful failed human instruction; "
                          "reconcile its recorded outcome first.\n")
     elastic_marker = "<!-- pushbutton-elastic-research -->"
@@ -1330,6 +1332,38 @@ def provision_background_supervisor(home, config, env, owner, source, pool):
     print("Native detached supervisor: " + result.stdout.strip(), flush=True)
 
 
+def start_research_snapshots(stack, home, owner, source):
+    """Keep evidence export independent of model health and the gateway queue."""
+    from hermes_research_share import snapshot, publish
+    _, saved, _ = read_fleet_config(home, owner, source)
+    workspace = Path(saved.get("kanban", {}).get("default_workdir", str(Path.cwd()))).expanduser().resolve()
+    if not workspace.is_dir() or workspace in (Path.home(), Path("/")):
+        print("Research snapshots skipped: choose a specific project workspace.", flush=True)
+        return
+    storage = home / "research-share"
+    stop_event = threading.Event()
+    def run():
+        while not stop_event.is_set():
+            try:
+                directory = snapshot(workspace, storage)
+                print("Saved local research digest: " + str(directory), flush=True)
+                # Peer sharing is opt-in because research artifacts can be private.
+                path = home / "research-share-config.json"
+                if path.is_file() and not path.is_symlink():
+                    options = json.loads(path.read_text())
+                    if options.get("shared"):
+                        import socket as _socket
+                        identity = options.get("identity", _socket.gethostname() + "-" + hashlib.sha256(str(home).encode()).hexdigest()[:8])
+                        meta = publish(storage, Path(options["shared"]).expanduser().resolve(), identity)
+                        print("Saved peer meta-summary: " + str(meta), flush=True)
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+                print(f"Research snapshot failed; will retry: {exc}", file=sys.stderr, flush=True)
+            stop_event.wait(900)
+    thread = threading.Thread(target=run, name="pushbutton-research-snapshots", daemon=True)
+    thread.start()
+    stack.callback(stop_event.set)
+
+
 def serve_persistent(args, stack, hermes, home, config, env, owner, source, coder_url, workers, pool, coding_slots):
     """Keep model workers and exactly one native gateway under service ownership."""
     setup_kanban_team(hermes, home, config, env, owner, source, coding_slots)
@@ -1340,6 +1374,7 @@ def serve_persistent(args, stack, hermes, home, config, env, owner, source, code
         # available even when native cron provisioning needs intervention.
         print(f"Detached supervisor provisioning failed (not active by default): {exc}",
               file=sys.stderr, flush=True)
+    start_research_snapshots(stack, home, owner, source)
     ready = home / ".fleet-ready"
     def clear_ready():
         ready.unlink(missing_ok=True)
