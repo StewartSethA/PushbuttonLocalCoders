@@ -231,7 +231,7 @@ class FleetTest(unittest.TestCase):
                 config = json.loads((home / "config.yaml").read_text())
                 self.assertEqual(config["goals"], {"max_turns": 1000000, "other": True})
                 self.assertEqual(config["kanban"]["max_spawn"], 4)
-                self.assertEqual(config["display"], {"busy_input_mode": "steer", "busy_ack_enabled": True})
+                self.assertEqual(config["display"], {"busy_input_mode": "interrupt", "busy_ack_enabled": True})
                 self.assertNotIn("display", json.loads((profile / "config.yaml").read_text()))
                 self.assertNotIn("display", json.loads((unmanaged / "config.yaml").read_text()))
                 self.assertEqual(json.loads((profile / "config.yaml").read_text())["goals"]["max_turns"], 1000000)
@@ -266,7 +266,7 @@ class FleetTest(unittest.TestCase):
             fleet.refresh_managed_operator_defaults(home, home, home)
             path = home / "config.yaml"
             self.assertEqual(json.loads(path.read_text())["display"], {
-                "other": "keep", "busy_input_mode": "steer", "busy_ack_enabled": True})
+                "other": "keep", "busy_input_mode": "interrupt", "busy_ack_enabled": True})
             original = path.read_bytes()
             backups = list(home.glob("config.before-resume-*"))
             fleet.refresh_managed_operator_defaults(home, home, home)
@@ -435,6 +435,7 @@ class FleetTest(unittest.TestCase):
                     (home / "profiles" / argv[3]).mkdir(parents=True)
                 return SimpleNamespace(returncode=0)
             config = {"model": {"default": "tiny", "base_url": "http://127.0.0.1:19288/v1"},
+                      "delegation": {"base_url": "http://127.0.0.1:19288/worker/v1"},
                       "approvals": {"mode": "smart"}}
             with patch.object(fleet.subprocess, "run", side_effect=fake_run) as run:
                 fleet.setup_kanban_team("hermes", home, config, env, home, home, 7)
@@ -442,7 +443,10 @@ class FleetTest(unittest.TestCase):
                 manager = json.loads((home / "config.yaml").read_text())
                 self.assertEqual(manager["kanban"]["max_in_progress"], 6)
                 self.assertEqual(manager["kanban"]["orchestrator_profile"], "default")
+                self.assertFalse(manager["kanban"]["auto_subscribe_on_create"])
                 worker = home / "profiles/pushbutton-reviewer"
+                self.assertEqual(json.loads((worker / "config.yaml").read_text())["model"]["base_url"],
+                                 "http://127.0.0.1:19288/worker/v1")
                 soul = worker / "SOUL.md"
                 soul.write_text("custom persona")
                 fleet.write_fleet_config(home, {"kanban": {"max_spawn": 0}})
@@ -875,7 +879,7 @@ config = json.loads((home / "config.yaml").read_text())
 assert config["delegation"]["max_concurrent_children"] == 14
 assert config["model"]["context_length"] == config["model"]["ollama_num_ctx"] == 65536
 assert config["goals"]["max_turns"] == 1000000
-assert config["display"]["busy_input_mode"] == "steer"
+assert config["display"]["busy_input_mode"] == "interrupt"
 assert config["display"]["busy_ack_enabled"] is True
 assert config["checkpoints"]["enabled"] is False
 def query(url):
