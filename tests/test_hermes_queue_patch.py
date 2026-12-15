@@ -55,6 +55,37 @@ class Lifecycle(unittest.TestCase):
                     mod.change(source, "check")
                 self.assertEqual((source/"old.py").read_text(), "x = 9\n")
 
+    def test_bundle_exact_source_and_partial_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(source), *args], stderr=subprocess.STDOUT)
+            git("init")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            for name in ("queue", "goal"):
+                (source / (name + ".py")).write_text("x = 1\n")
+            git("add", ".")
+            git("commit", "-m", "fixture")
+            revision = git("rev-parse", "HEAD").decode().strip()
+            patches = root / "patches"
+            patches.mkdir()
+            for name in ("queue", "goal"):
+                p = name + ".py"
+                (patches / (name + ".patch")).write_text(
+                    f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-x = 1\n+x = 2\n")
+            with patch.multiple(mod, ROOT=root, PATCHES={revision: "queue.patch"},
+                                GOAL_PATCHES={revision: "goal.patch"}, EXISTING=("queue.py",), NEW=(),
+                                GOAL_EXISTING=("goal.py",), GOAL_NEW=()), patch.object(mod, "active_owners", return_value=[]):
+                self.assertEqual(mod.change_bundle(source, "check"), ("clean", "clean"))
+                mod.change(source, "apply", True)
+                self.assertEqual(mod.change_bundle(source, "check"), ("patched", "clean"))
+                with self.assertRaisesRegex(RuntimeError, "offline-maintenance"):
+                    mod.change_bundle(source, "apply")
+                self.assertEqual(mod.change_bundle(source, "apply", True), ("patched", "patched"))
+                self.assertEqual(mod.change_bundle(source, "rollback", True), ("clean", "clean"))
 
 if __name__ == "__main__":
     unittest.main()
