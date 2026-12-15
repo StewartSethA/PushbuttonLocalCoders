@@ -90,6 +90,23 @@ class RecoveryTests(unittest.TestCase):
                            interrupt_active=True), Path("/home/test"), "x", Path("/state"))
             load.assert_called_once()
 
+    def test_handoff_requires_stopped_fleet(self):
+        with patch.object(r, "unit_properties", return_value={"ActiveState": "active", "MainPID": "12"}), patch.object(r, "fleet_gateway_processes") as scan:
+            with self.assertRaises(r.RecoveryError):
+                r.cold_handoff(Path("/fleet"), "unit")
+            scan.assert_not_called()
+
+    def test_handoff_refuses_respawn(self):
+        with patch.object(r, "unit_properties", return_value={"ActiveState": "inactive", "MainPID": "0"}), patch.object(r, "fleet_gateway_processes", side_effect=[[], [(123, [])]]), patch.object(r, "terminate_external_gateway") as kill:
+            with self.assertRaisesRegex(r.RecoveryError, "appeared"):
+                r.cold_handoff(Path("/fleet"), "unit")
+            kill.assert_not_called()
+
+    def test_handoff_quiet(self):
+        with patch.object(r, "unit_properties", return_value={"ActiveState": "inactive", "MainPID": "0"}), patch.object(r, "fleet_gateway_processes", return_value=[]), patch.object(r.time, "sleep") as sleep:
+            r.cold_handoff(Path("/fleet"), "unit")
+            self.assertEqual(sleep.call_count, 5)
+
     def test_atomic(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "nested" / "file"

@@ -294,6 +294,111 @@ def status(args, home, unit, state):
     print("Health is not evidence of a successful manager turn.")
 
 
+def wait_gateway_exit(home, seconds, clock=time.monotonic, sleep=time.sleep):
+    deadline = clock() + seconds
+    while True:
+        remaining = fleet_gateway_processes(home)
+        if not remaining or clock() >= deadline:
+            return remaining
+        sleep(1)
+
+
+def terminate_external_gateway(pid, home):
+    """Escalate only an explicitly identified user-session gateway, using a pidfd.
+
+    Run the gateway's Python interpreter because the system Python may be 3.8.
+    Never signal a service-owned gateway or retry against new replacement PIDs.
+    """
+    proc = Path("/proc") / str(pid)
+    try:
+        executable = (proc / "exe").resolve(strict=True)
+    except FileNotFoundError:
+        return
+    if not executable.name.startswith("python"):
+        raise RecoveryError("Unexpected gateway executable; no forced termination")
+    program = r'''
+import os, select, signal, sys
+from pathlib import Path
+pid, home = int(sys.argv[1]), sys.argv[2]
+proc = Path("/proc") / str(pid)
+if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+    raise SystemExit("No PID-bound signalling support; refusing forced termination")
+try:
+    fd = os.pidfd_open(pid)
+except ProcessLookupError:
+    sys.exit(0)
+try:
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    if poll.poll(0):
+        sys.exit(0)
+    if proc.stat().st_uid != os.getuid():
+        raise SystemExit("Gateway UID mismatch")
+    argv = (proc / "cmdline").read_bytes().split(b"\0")
+    env = (proc / "environ").read_bytes().split(b"\0")
+    groups = [line.split(":", 2)[-1] for line in (proc / "cgroup").read_text().splitlines()]
+    if os.fsencode("HERMES_HOME=" + home) not in env or not any(
+        a == b"gateway" and i+1 < len(argv) and argv[i+1] == b"run"
+        for i, a in enumerate(argv)
+    ):
+        raise SystemExit("Gateway identity changed")
+    if not any("/session-" in g and ".scope" in g for g in groups):
+        raise SystemExit("Not an identified user login-session gateway; resolve its supervisor first")
+    if any(any(part.endswith(".service") for part in g.split("/") if not part.startswith("user@")) for g in groups):
+        raise SystemExit("Service-owned gateway; refusing forced termination")
+    for sig, timeout in ((signal.SIGTERM, 60000), (signal.SIGKILL, 15000)):
+        try:
+            signal.pidfd_send_signal(fd, sig)
+        except ProcessLookupError:
+            break
+        print("Sent", sig.name, "to verified gateway", pid, flush=True)
+        if poll.poll(timeout):
+            break
+    else:
+        raise SystemExit("Gateway did not exit")
+finally:
+    os.close(fd)
+'''
+    result = subprocess.run([str(executable), "-I", "-S", "-c", program, str(pid), str(home)],
+                            timeout=90)
+    if result.returncode:
+        raise RecoveryError("Scoped gateway termination refused or failed")
+
+
+def cold_handoff(home, unit):
+    # The fleet and its retry loop must be stopped before handing off the
+    # gateway. Do not restart an old release or chase a respawning gateway.
+    props = unit_properties(unit)
+    if props.get("ActiveState") != "inactive" or int(props.get("MainPID", "0")) != 0:
+        raise RecoveryError("Fleet has not stopped; refusing gateway handoff")
+    existing = fleet_gateway_processes(home)
+    if existing:
+        original = {pid for pid, _ in existing}
+        hermes = Path.home() / ".local/bin/hermes"
+        if not hermes.is_file() or not os.access(hermes, os.X_OK):
+            raise RecoveryError("Native Hermes executable not found")
+        env = dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home))
+        for key in ("HERMES_PROFILE", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+            env.pop(key, None)
+        result = subprocess.run([str(hermes), "gateway", "stop", "--yes"],
+                                env=env, timeout=90)
+        if result.returncode:
+            print("Native stop returned", result.returncode, "; checking live ownership.", flush=True)
+        remaining = wait_gateway_exit(home, 45)
+        for pid, _ in remaining:
+            if pid not in original:
+                raise RecoveryError("New gateway appeared while fleet stopped; close auto-start clients or resolve other supervisor")
+            terminate_external_gateway(pid, home)
+    # Require a quiet interval, not just a single empty process snapshot.
+    for _ in range(5):
+        if fleet_gateway_processes(home):
+            raise RecoveryError("Gateway appeared while fleet stopped; no replacement fleet started")
+        props = unit_properties(unit)
+        if props.get("ActiveState") != "inactive" or int(props.get("MainPID", "0")) != 0:
+            raise RecoveryError("Fleet restarted externally during maintenance")
+        time.sleep(1)
+
+
 def activate(args, home, unit, state):
     if not args.checkpointed:
         if not getattr(args, "accept_uncheckpointed", False) or not args.interrupt_active:
@@ -313,9 +418,12 @@ def activate(args, home, unit, state):
     argv = [os.fsdecode(x) for x in (proc / "cmdline").read_bytes().split(b"\0") if x]
     newargv = replacement_argv(argv, (proc / "exe").resolve(), home, release)
     port = router_port(home, args.router_port, pid)
+    takeover = getattr(args, "cold_takeover", False)
+    if takeover and not args.interrupt_active:
+        raise RecoveryError("--cold-takeover requires --interrupt-active")
     outside = external_gateways(home, props.get("ControlGroup", ""))
-    if outside:
-        raise RecoveryError("Same-home gateway(s) outside fleet service: {}. Resolve ownership before restarting; no process was stopped.".format(outside))
+    if outside and not takeover:
+        raise RecoveryError("Same-home gateway(s) outside fleet service: {}. Resolve ownership or explicitly use --cold-takeover.".format(outside))
     listening, connections = listener_and_connections(socket_rows(), pid, port)
     if not listening:
         raise RecoveryError("Service does not own the expected router listener")
@@ -343,7 +451,7 @@ def activate(args, home, unit, state):
             raise RecoveryError("Effective ExecStart did not select the recovery worktree")
         if int(updated.get("MainPID", "0")) != pid:
             raise RecoveryError("Service PID changed during preflight")
-        if external_gateways(home, updated.get("ControlGroup", "")):
+        if not takeover and external_gateways(home, updated.get("ControlGroup", "")):
             raise RecoveryError("A gateway outside the fleet service appeared during preflight")
         still_listening, count = listener_and_connections(socket_rows(), pid, port)
         if not still_listening or (count and not args.interrupt_active):
@@ -359,8 +467,16 @@ def activate(args, home, unit, state):
     print("Restarting the selected user fleet service; in-flight inference may be lost.", flush=True)
     # From this point onward never auto-restart the old, potentially broken
     # checkout. The explicit activation record permits operator-directed rollback.
-    run("systemctl", "--user", "restart", unit, timeout=180)
+    if takeover:
+        print("Stopping fleet first to quiesce gateway restart loop.", flush=True)
+        run("systemctl", "--user", "stop", unit, timeout=240)
+        cold_handoff(home, unit)
+        print("Starting verified release after gateway handoff.", flush=True)
+        run("systemctl", "--user", "start", unit, timeout=180)
+    else:
+        run("systemctl", "--user", "restart", unit, timeout=180)
     deadline = time.monotonic() + args.timeout
+    verified_samples = 0
     while time.monotonic() < deadline:
         props = unit_properties(unit)
         newpid = int(props.get("MainPID", "0"))
@@ -368,12 +484,28 @@ def activate(args, home, unit, state):
             listening, _ = listener_and_connections(socket_rows(), newpid, port)
             if listening:
                 h = health(port)
+                owned_gateways = fleet_gateway_processes(home)
+                group = props.get("ControlGroup", "")
+                gateway_ok = (not takeover or (bool(group) and bool(owned_gateways)
+                              and not any(not any(g == group or g.startswith(group + "/")
+                                                  for g in groups) for _, groups in owned_gateways)))
+                try:
+                    ready_ok = read_ready(home).get("pid") == newpid
+                except RecoveryError:
+                    ready_ok = False
                 if (isinstance(h, dict) and h.get("status") == "ok" and
-                    h.get("max_per_backend") == 1 and "client_cancellations" in h):
+                    h.get("max_per_backend") == 1 and "client_cancellations" in h
+                    and h.get("available_replicas", 0) > 0
+                    and gateway_ok and (ready_ok or not takeover)):
+                    verified_samples += 1
+                    if takeover and verified_samples < 3:
+                        time.sleep(5)
+                        continue
                     print("LIVE ROUTER PATCHES ACTIVE:", newpid, json.dumps(h, sort_keys=True))
                     atomic(state / "active.json", json.dumps({"sha": sha, "pid": newpid, "release": str(release)}) + "\n")
                     print("Gateway/manager recovery is separate; verify a successful real turn.")
                     return
+        verified_samples = 0
         time.sleep(5)
     raise RecoveryError("Activation did not verify before deadline. Inspect service journal and activation record; no automatic rollback to untested code.")
 
@@ -409,6 +541,7 @@ def main(argv=None):
     confirm.add_argument("--checkpointed", action="store_true", help="Confirm experiments checkpointed and new admissions paused")
     confirm.add_argument("--accept-uncheckpointed", action="store_true", help="Explicitly accept loss of uncheckpointed work; requires --interrupt-active")
     p.add_argument("--interrupt-active", action="store_true", help="Explicitly allow interrupting existing TCP/inference connections")
+    p.add_argument("--cold-takeover", action="store_true", help="Stop fleet before resolving external gateway; may forcibly terminate a verified login-session gateway")
     p.add_argument("--timeout", type=int, default=900)
     p = sub.add_parser("gateway", help="Native detached gateway restart; no fleet restart")
     p.add_argument("--checkpointed", action="store_true")
