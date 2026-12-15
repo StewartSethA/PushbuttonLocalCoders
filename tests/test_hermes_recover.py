@@ -90,6 +90,19 @@ class RecoveryTests(unittest.TestCase):
                            interrupt_active=True), Path("/home/test"), "x", Path("/state"))
             load.assert_called_once()
 
+    def test_stopped_failed_service(self):
+        with patch.object(r.Path, "iterdir", return_value=[]):
+            self.assertTrue(r.stopped_fleet({"ActiveState": "failed", "MainPID": "0", "ControlPID": "0"}, "fleet.service"))
+            self.assertFalse(r.stopped_fleet({"ActiveState": "failed", "MainPID": "0", "ControlPID": "12"}, "fleet.service"))
+            self.assertFalse(r.stopped_fleet({"ActiveState": "activating", "MainPID": "0"}, "fleet.service"))
+
+    def test_continue_requires_explicit_consent(self):
+        from types import SimpleNamespace
+        with patch.object(r, "load_prepared") as load:
+            with self.assertRaises(r.RecoveryError):
+                r.continue_activation(SimpleNamespace(accept_uncheckpointed=False, interrupt_active=True), Path("/fleet"), "unit", Path("/state"))
+            load.assert_not_called()
+
     def test_handoff_requires_stopped_fleet(self):
         with patch.object(r, "unit_properties", return_value={"ActiveState": "active", "MainPID": "12"}), patch.object(r, "fleet_gateway_processes") as scan:
             with self.assertRaises(r.RecoveryError):

@@ -80,7 +80,7 @@ def replacement_argv(argv, executable, home, release):
 
 def unit_properties(unit):
     raw = run("systemctl", "--user", "show", unit,
-              "--property=MainPID,ActiveState,KillMode,ControlGroup,ExecStart,DropInPaths")
+              "--property=MainPID,ControlPID,ActiveState,KillMode,ControlGroup,ExecStart,DropInPaths")
     return dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
 
 
@@ -365,11 +365,41 @@ finally:
         raise RecoveryError("Scoped gateway termination refused or failed")
 
 
+def stopped_fleet(props, unit):
+    """A terminated service can be failed (e.g. launcher exits 130 on stop).
+
+    Failed alone is insufficient: require zero main/control PIDs and no
+    remaining owned processes in this service's cgroup.
+    """
+    if (props.get("ActiveState") not in ("inactive", "failed")
+            or int(props.get("MainPID", "-1")) != 0
+            or int(props.get("ControlPID", "0")) != 0):
+        return False
+    group = props.get("ControlGroup", "")
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            groups = [line.split(":", 2)[-1] for line in
+                      (proc / "cgroup").read_text().splitlines()]
+            if any((group and (g == group or g.startswith(group + "/")))
+                   or unit in g.split("/") for g in groups):
+                return False
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            # Cannot establish that a same-user process is unrelated.
+            return False
+    return True
+
+
 def cold_handoff(home, unit):
     # The fleet and its retry loop must be stopped before handing off the
     # gateway. Do not restart an old release or chase a respawning gateway.
     props = unit_properties(unit)
-    if props.get("ActiveState") != "inactive" or int(props.get("MainPID", "0")) != 0:
+    if not stopped_fleet(props, unit):
         raise RecoveryError("Fleet has not stopped; refusing gateway handoff")
     existing = fleet_gateway_processes(home)
     if existing:
@@ -394,7 +424,7 @@ def cold_handoff(home, unit):
         if fleet_gateway_processes(home):
             raise RecoveryError("Gateway appeared while fleet stopped; no replacement fleet started")
         props = unit_properties(unit)
-        if props.get("ActiveState") != "inactive" or int(props.get("MainPID", "0")) != 0:
+        if not stopped_fleet(props, unit):
             raise RecoveryError("Fleet restarted externally during maintenance")
         time.sleep(1)
 
@@ -475,8 +505,13 @@ def activate(args, home, unit, state):
         run("systemctl", "--user", "start", unit, timeout=180)
     else:
         run("systemctl", "--user", "restart", unit, timeout=180)
+    verify_live_release(args, home, unit, state, sha, release, pid, port, takeover)
+
+
+def verify_live_release(args, home, unit, state, sha, release, pid, port, takeover):
     deadline = time.monotonic() + args.timeout
     verified_samples = 0
+    last_pid = None
     while time.monotonic() < deadline:
         props = unit_properties(unit)
         newpid = int(props.get("MainPID", "0"))
@@ -497,6 +532,9 @@ def activate(args, home, unit, state):
                     h.get("max_per_backend") == 1 and "client_cancellations" in h
                     and h.get("available_replicas", 0) > 0
                     and gateway_ok and (ready_ok or not takeover)):
+                    if newpid != last_pid:
+                        verified_samples = 0
+                    last_pid = newpid
                     verified_samples += 1
                     if takeover and verified_samples < 3:
                         time.sleep(5)
@@ -508,6 +546,48 @@ def activate(args, home, unit, state):
         verified_samples = 0
         time.sleep(5)
     raise RecoveryError("Activation did not verify before deadline. Inspect service journal and activation record; no automatic rollback to untested code.")
+
+
+def continue_activation(args, home, unit, state):
+    """Resume an interrupted cold activation, without requiring a live old router."""
+    if not args.accept_uncheckpointed or not args.interrupt_active:
+        raise RecoveryError("Explicit --accept-uncheckpointed --interrupt-active required")
+    port = args.router_port
+    if port is None or not 1 <= port <= 65535:
+        raise RecoveryError("Supply the previous router port explicitly")
+    sha, release = load_prepared(state)
+    verify_release(release, sha)
+    props = unit_properties(unit)
+    if not stopped_fleet(props, unit) or props.get("KillMode") != "control-group":
+        raise RecoveryError("Expected a completely stopped fleet service")
+    config = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).absolute()
+    dropin = config / "systemd/user" / (unit + ".d") / "90-pushbutton-recovery.conf"
+    if dropin.is_symlink() or not dropin.is_file() or dropin.stat().st_uid != os.getuid():
+        raise RecoveryError("Missing owned recovery override")
+    expected = str(release / "lib/hermes_ollama_fleet.py")
+    if expected not in dropin.read_text() or expected not in props.get("ExecStart", ""):
+        raise RecoveryError("Installed override does not select the verified release")
+    if str(home) not in props.get("ExecStart", "") or "--fleet-service" not in props.get("ExecStart", ""):
+        raise RecoveryError("Effective service command does not match the selected fleet")
+    records = []
+    for path in state.glob("activation-*/manifest.json"):
+        try:
+            record = json.loads(path.read_text())
+            if record.get("sha") == sha and record.get("dropin") == str(dropin):
+                records.append(path)
+        except (OSError, ValueError):
+            continue
+    if not records:
+        raise RecoveryError("No matching prior activation record")
+    print("Resuming stopped fleet:", props.get("ActiveState"), "MainPID=0", flush=True)
+    cold_handoff(home, unit)
+    props = unit_properties(unit)
+    if not stopped_fleet(props, unit) or expected not in props.get("ExecStart", ""):
+        raise RecoveryError("Fleet state or override changed during handoff")
+    run("systemctl", "--user", "reset-failed", unit, timeout=30, check=False)
+    print("Starting verified release after completed handoff.", flush=True)
+    run("systemctl", "--user", "start", unit, timeout=180)
+    verify_live_release(args, home, unit, state, sha, release, 0, port, True)
 
 
 def gateway(args, home):
@@ -543,6 +623,10 @@ def main(argv=None):
     p.add_argument("--interrupt-active", action="store_true", help="Explicitly allow interrupting existing TCP/inference connections")
     p.add_argument("--cold-takeover", action="store_true", help="Stop fleet before resolving external gateway; may forcibly terminate a verified login-session gateway")
     p.add_argument("--timeout", type=int, default=900)
+    p = sub.add_parser("continue", help="Finish interrupted cold activation from stopped fleet")
+    p.add_argument("--accept-uncheckpointed", action="store_true")
+    p.add_argument("--interrupt-active", action="store_true")
+    p.add_argument("--timeout", type=int, default=900)
     p = sub.add_parser("gateway", help="Native detached gateway restart; no fleet restart")
     p.add_argument("--checkpointed", action="store_true")
     args = parser.parse_args(argv)
@@ -567,6 +651,10 @@ def main(argv=None):
             if args.timeout < 10:
                 raise RecoveryError("Timeout must be at least 10 seconds")
             activate(args, home, unit, state)
+        elif args.command == "continue":
+            if args.timeout < 10:
+                raise RecoveryError("Timeout must be at least 10 seconds")
+            continue_activation(args, home, unit, state)
         elif args.command == "gateway":
             gateway(args, home)
 
