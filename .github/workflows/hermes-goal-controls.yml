@@ -2,23 +2,35 @@ name: Hermes goal control patch
 on:
   push:
     paths:
-      - 'patches/hermes-goal-controls.patch'
+      - 'patches/hermes-goal-controls*.patch'
+      - 'patches/hermes-operator-queue*.patch'
       - '.github/workflows/hermes-goal-controls.yml'
   pull_request:
     paths:
-      - 'patches/hermes-goal-controls.patch'
+      - 'patches/hermes-goal-controls*.patch'
+      - 'patches/hermes-operator-queue*.patch'
       - '.github/workflows/hermes-goal-controls.yml'
   workflow_dispatch:
 jobs:
   goal-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: f53fea45ee6e5a74cd44d80b1ee448a0a74877dd
+            goal: patches/hermes-goal-controls.patch
+            queue: patches/hermes-operator-queue.patch
+          - ref: 0d1146454c1f98757ec420f14ab480c29dc8367e
+            goal: patches/hermes-goal-controls-0d114645.patch
+            queue: patches/hermes-operator-queue-0d114645.patch
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
-          ref: f53fea45ee6e5a74cd44d80b1ee448a0a74877dd
+          ref: ${{ matrix.ref }}
           path: upstream
       - uses: astral-sh/setup-uv@v6
         with:
@@ -27,8 +39,8 @@ jobs:
       - name: Apply and install isolated test environment
         working-directory: upstream
         run: |
-          git apply --check "$GITHUB_WORKSPACE/patches/hermes-goal-controls.patch"
-          git apply "$GITHUB_WORKSPACE/patches/hermes-goal-controls.patch"
+          git apply --check "$GITHUB_WORKSPACE/${{ matrix.queue }}" "$GITHUB_WORKSPACE/${{ matrix.goal }}"
+          git apply "$GITHUB_WORKSPACE/${{ matrix.queue }}" "$GITHUB_WORKSPACE/${{ matrix.goal }}"
           python3 -m py_compile hermes_cli/goal_command.py hermes_cli/goals/manager.py tests/hermes_cli/test_pushbutton_goal_controls.py
           uv sync --locked --python 3.14 --group dev --extra all
       - name: Goal regression suite
@@ -39,3 +51,4 @@ jobs:
           NOUS_API_KEY: ''
         run: |
           uv run --no-sync python -m pytest -q tests/hermes_cli/test_pushbutton_goal_controls.py tests/hermes_cli/test_goals.py
+          uv run --no-sync python -m pytest -q tests/gateway/test_pushbutton_queue_policy.py tests/gateway/test_goal_continuation_drain.py tests/gateway/test_admission_queue_cap.py
