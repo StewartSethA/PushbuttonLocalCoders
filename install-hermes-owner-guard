@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Install a narrowly scoped gateway ownership fence in the supported Hermes checkout."""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BASE = "750c82d8c6"
+HELPER = "hermes_cli/pushbutton_fleet_owner.py"
+RUN = "hermes_cli/gateway.py"
+SPAWN = "hermes_cli/gateway_runtime_start.py"
+RUN_ANCHOR = "    from gateway.webapp_listener import ListenAddressError, resolve_listen_override, scoped_listen_override\n"
+RUN_BLOCK = """    # Pushbutton: do not let client-triggered startup escape the fleet service.
+    from hermes_cli.pushbutton_fleet_owner import gateway_allowed, refusal
+    if not gateway_allowed(get_hermes_home()):
+        print_error(refusal(get_hermes_home()))
+        sys.exit(78)
+"""
+SPAWN_ANCHOR = "    home = profile_home.resolve()\n    root = Path(project_root_str())\n"
+SPAWN_BLOCK = """    home = profile_home.resolve()
+    from hermes_cli.pushbutton_fleet_owner import fleet_root, refusal
+    if fleet_root(home) is not None:
+        raise RuntimeStartError("pushbutton_fleet_supervised", detail=refusal(home))
+    root = Path(project_root_str())
+"""
+
+
+def replace_once(text, anchor, replacement):
+    if text.count(anchor) != 1:
+        raise RuntimeError("Expected exactly one source anchor")
+    return text.replace(anchor, replacement, 1)
+
+
+def desired_sources(root, helper):
+    head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    if not head.startswith(BASE):
+        raise RuntimeError("Unsupported Hermes revision " + head + "; refusing blind patch")
+    results = {}
+    for name, anchor, replacement in (
+        (RUN, RUN_ANCHOR, RUN_BLOCK + RUN_ANCHOR),
+        (SPAWN, SPAWN_ANCHOR, SPAWN_BLOCK),
+    ):
+        original = subprocess.check_output(["git", "-C", str(root), "show", "HEAD:" + name])
+        desired = replace_once(original.decode("utf-8"), anchor, replacement).encode("utf-8")
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("Unexpected file: " + name)
+        if path.read_bytes() not in (original, desired):
+            raise RuntimeError("Unrelated local changes in " + name + "; refusing overwrite")
+        results[name] = desired
+    path = root / HELPER
+    if path.is_symlink() or (path.exists() and path.read_bytes() != helper):
+        raise RuntimeError("Unrelated helper exists; refusing overwrite")
+    return {HELPER: helper, **results}
+
+
+def write_atomic(path, data, mode):
+    fd, tmp = tempfile.mkstemp(prefix=".pushbutton-owner-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, str(path))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def run_tests(helper):
+    namespace = {}
+    exec(compile(helper, HELPER, "exec"), namespace)
+    root_for = namespace["fleet_root"]
+    allowed = namespace["gateway_allowed"]
+    unit = namespace["fleet_unit"]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "fleet"
+        profile = root / "profiles" / "coder"
+        profile.mkdir(parents=True)
+        (root / ".pushbutton-fleet").touch()
+        expected = "0::/user.slice/" + unit(root) + "\n"
+        assert root_for(root) == root
+        assert root_for(profile) == root
+        assert allowed(root, expected)
+        assert allowed(profile, expected)
+        assert not allowed(root, "0::/user.slice/session-1.scope")
+        assert not allowed(profile, "0::/user.slice/" + unit(root) + ".other")
+        assert allowed(Path(tmp) / "unrelated", "")
+        assert not allowed(root, "")
+        assert replace_once("abc", "b", "x") == "axc"
+        try:
+            replace_once("abcabc", "b", "x")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Ambiguous anchor accepted")
+    print("PASS: gateway ownership and exact-anchor tests", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hermes-source", type=Path, default=Path.home()/".hermes/hermes-agent")
+    parser.add_argument("--helper", type=Path, required=True)
+    parser.add_argument("--python", required=True, help="Hermes-compatible interpreter for syntax checks")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    os.umask(0o077)
+    helper = args.helper.read_bytes()
+    run_tests(helper)
+    if args.self_test:
+        return
+    root = args.hermes_source.resolve()
+    if root.stat().st_uid != os.getuid():
+        raise RuntimeError("Hermes checkout not owned by current user")
+    wanted = desired_sources(root, helper)
+    # Compile all candidates with the actual modern runtime, without importing
+    # gateway code or launching any process which could claim gateway ownership.
+    with tempfile.TemporaryDirectory() as tmp:
+        files = []
+        for i, (name, data) in enumerate(wanted.items()):
+            p = Path(tmp) / (str(i) + ".py")
+            p.write_bytes(data)
+            files.append(str(p))
+        subprocess.run([args.python, "-I", "-S", "-c",
+                        "import sys; [compile(open(p,'rb').read(),p,'exec') for p in sys.argv[1:]]",
+                        *files], check=True, timeout=30)
+    backup = Path.home()/".local/state/pushbutton/repair-backups"/("gateway-owner-"+str(time.time_ns()))
+    backup.mkdir(parents=True)
+    before = {}
+    for name, data in wanted.items():
+        path = root/name
+        old = path.read_bytes() if path.exists() else None
+        mode = (path.stat().st_mode & 0o777) if old is not None else 0o644
+        before[name] = old, mode
+        if old is not None:
+            target = backup/name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(old)
+    # Recheck all source identities before installation. Helper first, then
+    # gateway entrypoint, then auto-launch preflight.
+    if desired_sources(root, helper) != wanted:
+        raise RuntimeError("Checkout changed during preparation")
+    for name, data in wanted.items():
+        path = root/name
+        old, mode = before[name]
+        current = path.read_bytes() if path.exists() else None
+        if current != old:
+            raise RuntimeError("Concurrent change to " + name)
+        if current != data:
+            write_atomic(path, data, mode)
+        print("PASS:", name, flush=True)
+    print("Gateway fence installed. Backups:", backup, flush=True)
+    print("Existing imported code is unchanged; new gateway launches use the patched source.", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        print("STOP:", e, file=sys.stderr)
+        sys.exit(1)
