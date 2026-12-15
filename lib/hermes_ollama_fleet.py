@@ -334,12 +334,17 @@ def prepare_mtp_model(url, model, tags, depth, batch=None):
     return alias
 
 
-def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mtp=0, slots=1, batch=None, processes=None):
+def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mtp=0, slots=1, batch=None, processes=None, allow_vulkan=False):
     url = f"http://127.0.0.1:{port}"
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, OLLAMA_HOST=url,
                OLLAMA_VULKAN="0", GGML_VK_VISIBLE_DEVICES="-1", OLLAMA_SCHED_SPREAD="false",
                OLLAMA_CONTEXT_LENGTH=str(context), OLLAMA_NUM_PARALLEL=str(slots),
                OLLAMA_MAX_LOADED_MODELS="1", OLLAMA_KEEP_ALIVE="-1")
+    if allow_vulkan:
+        # Only enabled after validating an unmasked single-NVIDIA-GPU host.
+        # Do not force a CUDA UUID onto an independently enumerated Vulkan device.
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        env.update(OLLAMA_VULKAN="1", GGML_VK_VISIBLE_DEVICES="0")
     if threads:
         env["LLAMA_ARG_THREADS"] = str(threads)
         env["OMP_NUM_THREADS"] = str(threads)
@@ -1389,6 +1394,15 @@ def run(args, stack):
         ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"], text=True
     ).split()
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    allow_vulkan = getattr(args, "allow_vulkan", False)
+    if allow_vulkan:
+        if (len(devices) != 1 or visible is not None or args.gpus not in (None, 1)
+                or os.environ.get("SLURM_JOB_ID") or os.environ.get("SLURM_JOBID")
+                or os.environ.get("NVIDIA_VISIBLE_DEVICES") not in (None, "all")):
+            raise FleetAllocationError("--allow-vulkan is restricted to an unmasked single-NVIDIA-GPU host outside scheduler jobs; Vulkan device indices do not follow CUDA masks.")
+        if args.mtp or is_qwen4(args.model):
+            raise FleetAllocationError("--allow-vulkan currently supports non-Qwen4 models without MTP only.")
+        print("Allowing Vulkan discovery on the single GPU; full residency and overlap probes remain mandatory.", flush=True)
     if visible is not None:
         selected = []
         for item in visible.split(","):
@@ -1486,6 +1500,8 @@ def run(args, stack):
         model = args.approval_model if reviewer else args.model
         context = (approval_context or args.context) if reviewer else args.context
         tuning = {"batch": batch} if batch is not None and not reviewer else {}
+        if allow_vulkan:
+            tuning["allow_vulkan"] = True
         worker_args = (gpu, args.port_base + i, model, context, logdir, ollama,
                        threads, 0 if reviewer else args.mtp,
                        approval_slots if reviewer else (2 if shared else 1))
@@ -1577,6 +1593,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", nargs="?", default="qwen4", help="model tag (default: qwen4, resolves to Unsloth UD-IQ3_S + Q8_0 Engram)")
     parser.add_argument("--gpus", type=int, help="total GPU count (1 shares two slots; 2–16 reserve a reviewer GPU)")
+    parser.add_argument("--allow-vulkan", action="store_true", help="permit Vulkan discovery for a non-Qwen4 model on an unmasked single-NVIDIA-GPU host outside scheduler jobs; require GPU residency and overlap")
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
     parser.add_argument("--protect-processes", action="store_true", help="deny pkill/killall patterns; verify the installed Hermes guard without executing commands")
     parser.add_argument("--approval-deny", action="append", default=[], metavar="GLOB", help="additional Hermes approvals.deny glob; repeatable")
