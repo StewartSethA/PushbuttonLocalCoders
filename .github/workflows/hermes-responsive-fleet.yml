@@ -1,0 +1,73 @@
+name: Integrated Hermes responsive fleet
+on:
+  push:
+    branches: [main, 'fix/hermes-integrated-responsive-fleet']
+  pull_request:
+    paths:
+      - 'lib/hermes*.py'
+      - 'lib/coder_local_lb.py'
+      - 'hermes-recover'
+      - 'tests/test_hermes*.py'
+      - 'patches/hermes*.patch'
+      - '.github/workflows/hermes-responsive-fleet.yml'
+  workflow_dispatch:
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile integration modules
+        run: python -m py_compile lib/coder_local_lb.py lib/hermes_ollama_fleet.py lib/hermes_background_supervisor.py lib/hermes_research_share.py lib/hermes_operator_audit.py lib/hermes_queue_patch.py hermes-recover
+      - name: Existing fleet and recovery regressions
+        run: |
+          python tests/test_hermes_fleet.py
+          python tests/test_hermes_recover.py
+          python tests/test_hermes_queue_patch.py
+      - name: Concurrent HTTP routing, cancellations, detached scheduler, evidence and operator durability
+        run: |
+          python tests/test_hermes_responsiveness.py
+          python tests/test_hermes_research_share.py
+          python tests/test_hermes_operator_audit.py
+  upstream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: f53fea45ee6e5a74cd44d80b1ee448a0a74877dd
+            queue: patches/hermes-operator-queue.patch
+            goal: patches/hermes-goal-controls.patch
+          - ref: 0d1146454c1f98757ec420f14ab480c29dc8367e
+            queue: patches/hermes-operator-queue-0d114645.patch
+            goal: patches/hermes-goal-controls-0d114645.patch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.ref }}
+          path: upstream
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.12.13'
+          enable-cache: false
+      - name: Install both native repairs into the same isolated source tree
+        working-directory: upstream
+        run: |
+          git apply --check "$GITHUB_WORKSPACE/${{ matrix.queue }}" "$GITHUB_WORKSPACE/${{ matrix.goal }}"
+          git apply "$GITHUB_WORKSPACE/${{ matrix.queue }}" "$GITHUB_WORKSPACE/${{ matrix.goal }}"
+          uv sync --locked --python 3.14 --group dev --extra all
+      - name: Combined upstream admission and goal suites
+        working-directory: upstream
+        env:
+          OPENAI_API_KEY: ''
+          OPENROUTER_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          uv run --no-sync python -m pytest -q tests/hermes_cli/test_pushbutton_goal_controls.py tests/hermes_cli/test_goals.py
+          uv run --no-sync python -m pytest -q tests/gateway/test_pushbutton_queue_policy.py tests/gateway/test_admission_queue_cap.py tests/gateway/test_goal_continuation_drain.py
