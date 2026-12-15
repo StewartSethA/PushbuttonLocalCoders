@@ -77,6 +77,19 @@ class RecoveryTests(unittest.TestCase):
                 r.activate(SimpleNamespace(checkpointed=False), Path("/home/test"), "x", Path("/state"))
             load.assert_not_called()
 
+    def test_uncheckpointed_requires_interrupt_consent(self):
+        from types import SimpleNamespace
+        with patch.object(r, "load_prepared") as load:
+            with self.assertRaises(r.RecoveryError):
+                r.activate(SimpleNamespace(checkpointed=False, accept_uncheckpointed=True,
+                           interrupt_active=False), Path("/home/test"), "x", Path("/state"))
+            load.assert_not_called()
+            load.side_effect = r.RecoveryError("test preflight stop")
+            with self.assertRaisesRegex(r.RecoveryError, "test preflight stop"):
+                r.activate(SimpleNamespace(checkpointed=False, accept_uncheckpointed=True,
+                           interrupt_active=True), Path("/home/test"), "x", Path("/state"))
+            load.assert_called_once()
+
     def test_atomic(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "nested" / "file"

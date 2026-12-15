@@ -296,7 +296,9 @@ def status(args, home, unit, state):
 
 def activate(args, home, unit, state):
     if not args.checkpointed:
-        raise RecoveryError("Explicit --checkpointed required: this restarts GPU workers; stop new admissions and checkpoint experiments first")
+        if not getattr(args, "accept_uncheckpointed", False) or not args.interrupt_active:
+            raise RecoveryError("Checkpoint work first, or explicitly accept uncheckpointed work loss with --accept-uncheckpointed --interrupt-active")
+        print("WARNING: Experimental checkpoints are unverified; operator accepts interruption and loss of in-flight work.", flush=True)
     sha, release = load_prepared(state)
     verify_release(release, sha)
     props = unit_properties(unit)
@@ -403,7 +405,9 @@ def main(argv=None):
     p = sub.add_parser("prepare", help="Revalidate a known-good commit in an isolated worktree")
     p.add_argument("--baseline", required=True, help="Local Git commit or ref containing both fixes and both regression tests")
     p = sub.add_parser("activate", help="Explicit maintenance restart onto prepared release")
-    p.add_argument("--checkpointed", action="store_true", help="Confirm experiments checkpointed and new admissions paused")
+    confirm = p.add_mutually_exclusive_group()
+    confirm.add_argument("--checkpointed", action="store_true", help="Confirm experiments checkpointed and new admissions paused")
+    confirm.add_argument("--accept-uncheckpointed", action="store_true", help="Explicitly accept loss of uncheckpointed work; requires --interrupt-active")
     p.add_argument("--interrupt-active", action="store_true", help="Explicitly allow interrupting existing TCP/inference connections")
     p.add_argument("--timeout", type=int, default=900)
     p = sub.add_parser("gateway", help="Native detached gateway restart; no fleet restart")
