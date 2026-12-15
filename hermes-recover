@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Operator-controlled recovery of a persistent Hermes fleet (Python 3.8+)."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+TESTS = ("test_router_replica_capacity.py", "test_router_disconnect.py")
+
+
+class RecoveryError(RuntimeError):
+    pass
+
+
+def run(*argv, timeout=30, env=None, check=True):
+    p = subprocess.run([str(x) for x in argv], text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       timeout=timeout, env=env)
+    if check and p.returncode:
+        raise RecoveryError("{} failed ({}): {}".format(
+            argv[0], p.returncode, p.stderr.strip()[-2000:]))
+    return p.stdout.strip()
+
+
+def atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".recovery-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, str(path))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def systemd_quote(s):
+    s = str(s)
+    if any(c in s for c in "\r\n\0"):
+        raise RecoveryError("Unsafe systemd argument")
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def unit_name(home):
+    return "pushbutton-hermes-" + hashlib.sha256(str(home).encode()).hexdigest()[:16] + ".service"
+
+
+def option(argv, name):
+    values = []
+    for i, v in enumerate(argv):
+        if v == name and i + 1 < len(argv):
+            values.append(argv[i + 1])
+        elif v.startswith(name + "="):
+            values.append(v[len(name) + 1:])
+    if len(values) != 1:
+        raise RecoveryError("Expected exactly one " + name + " in service command")
+    return values[0]
+
+
+def replacement_argv(argv, executable, home, release):
+    if len(argv) < 3 or Path(argv[1]).name != "hermes_ollama_fleet.py":
+        raise RecoveryError("Unexpected fleet command; refusing to replace it")
+    if "--fleet-service" not in argv or Path(option(argv, "--fleet-home")).absolute() != home:
+        raise RecoveryError("Fleet command does not match requested home")
+    return [str(executable), str(release / "lib/hermes_ollama_fleet.py")] + argv[2:]
+
+
+def unit_properties(unit):
+    raw = run("systemctl", "--user", "show", unit,
+              "--property=MainPID,ActiveState,KillMode,ControlGroup,ExecStart,DropInPaths")
+    return dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+
+
+def read_ready(home):
+    try:
+        data = json.loads((home / ".fleet-ready").read_text())
+    except (OSError, ValueError):
+        raise RecoveryError("No valid fleet readiness record; status may still be inspected")
+    if not isinstance(data, dict):
+        raise RecoveryError("Invalid fleet readiness record")
+    return data
+
+
+def router_signature(h):
+    return (isinstance(h, dict) and h.get("status") == "ok"
+            and all(type(h.get(k)) is int and h[k] >= 0
+                    for k in ("replicas", "available_replicas", "requests",
+                              "prefix_affinity_hits"))
+            and 0 < h["replicas"] and h["available_replicas"] <= h["replicas"])
+
+
+def owned_listener_ports(rows, pid):
+    result = set()
+    for line in rows:
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "LISTEN" or not owns_socket(line, pid):
+            continue
+        m = re.fullmatch(r"127\.0\.0\.1:(\d+)", parts[3])
+        if m and 1 <= int(m.group(1)) <= 65535:
+            result.add(int(m.group(1)))
+    return result
+
+
+def router_port(home, override=None, pid=None):
+    if not isinstance(pid, int) or pid <= 1:
+        raise RecoveryError("Router discovery requires the current fleet service PID")
+    owned = owned_listener_ports(socket_rows(), pid)
+    if override is not None:
+        if override not in owned or not router_signature(health(override)):
+            raise RecoveryError("Specified port is not a verified router owned by the fleet service")
+        return override
+    try:
+        ready = read_ready(home)
+        p = urlsplit(str(ready.get("coder_url", "")))
+        if (ready.get("pid") == pid and p.scheme == "http" and
+            p.hostname == "127.0.0.1" and p.path.rstrip("/") == "/v1"
+            and p.port in owned and router_signature(health(p.port))):
+            return p.port
+    except (RecoveryError, ValueError):
+        pass
+    # The fleet writes .fleet-ready only after gateway attachment. In degraded
+    # operation it can be absent even though the router remains usable.
+    candidates = [p for p in sorted(owned) if router_signature(health(p))]
+    if len(candidates) != 1:
+        raise RecoveryError("Expected one verified fleet-owned router, found {}".format(candidates))
+    print("Readiness record absent/stale; verified router via live service listener:", candidates[0], flush=True)
+    return candidates[0]
+
+
+def fleet_gateway_processes(home):
+    """Read-only inventory, scoped by Unix UID and explicit HERMES_HOME."""
+    found = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            argv = [os.fsdecode(x) for x in (proc / "cmdline").read_bytes().split(b"\0") if x]
+            if not any(a == "gateway" and i + 1 < len(argv) and argv[i + 1] == "run"
+                       for i, a in enumerate(argv)):
+                continue
+            env = (proc / "environ").read_bytes().split(b"\0")
+            if os.fsencode("HERMES_HOME=" + str(home)) not in env:
+                continue
+            groups = [(x.split(":", 2)[-1]) for x in (proc / "cgroup").read_text().splitlines()]
+            found.append((int(proc.name), groups))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def external_gateways(home, control_group):
+    # The existing launcher starts a new gateway on restart. A gateway outside
+    # the fleet's service cgroup can survive and prevent the new owner starting.
+    return [pid for pid, groups in fleet_gateway_processes(home)
+            if not control_group or not any(g == control_group or g.startswith(control_group + "/") for g in groups)]
+
+
+def health(port):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open("http://127.0.0.1:{}/health".format(port), timeout=3) as r:
+            return json.loads(r.read(65536))
+    except (OSError, ValueError) as e:
+        return {"error": type(e).__name__}
+
+
+def socket_rows():
+    return run("ss", "-H", "-tanp").splitlines()
+
+
+def owns_socket(line, pid):
+    return re.search(r"\bpid=" + str(pid) + r"\b", line) is not None
+
+
+def listener_and_connections(rows, pid, port):
+    listener = False
+    count = 0
+    for line in rows:
+        a = line.split()
+        if len(a) < 5 or not owns_socket(line, pid):
+            continue
+        if a[0] == "LISTEN" and a[3] == "127.0.0.1:" + str(port):
+            listener = True
+        elif a[0] not in ("LISTEN", "TIME-WAIT"):
+            # Conservative: any owned TCP connection can be relevant. A socket
+            # is not a request, and an empty snapshot is not a drain barrier.
+            count += 1
+    return listener, count
+
+
+def validate_home(home):
+    if home.is_symlink() or not home.is_dir() or home.stat().st_uid != os.getuid():
+        raise RecoveryError("Expected an owned, existing, non-symlink fleet home")
+    if not (home / ".pushbutton-fleet").is_file():
+        raise RecoveryError("Not a saved Pushbutton fleet: " + str(home))
+
+
+def verify_release(release, sha):
+    if release.is_symlink() or not release.is_dir():
+        raise RecoveryError("Missing recovery worktree; run prepare")
+    if run("git", "-C", release, "rev-parse", "HEAD") != sha:
+        raise RecoveryError("Recovery worktree revision mismatch")
+    if run("git", "-C", release, "status", "--porcelain"):
+        raise RecoveryError("Recovery worktree is dirty; refusing to deploy")
+    source = (release / "lib/coder_local_lb.py").read_text()
+    fleet = (release / "lib/hermes_ollama_fleet.py").read_text()
+    for marker in ("class ReplicaCapacityExhausted", "def _watch_client_disconnect"):
+        if marker not in source:
+            raise RecoveryError("Recovery revision lacks " + marker)
+    if "max_per_backend=1" not in fleet:
+        raise RecoveryError("Recovery revision does not enable per-replica capacity")
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    for name in TESTS:
+        path = release / "tests" / name
+        if not path.is_file():
+            raise RecoveryError("Missing regression test " + name)
+        result = subprocess.run([sys.executable, "-B", str(path)], cwd=str(release),
+                                env=env, timeout=90)
+        if result.returncode:
+            raise RecoveryError("Regression failed: " + name)
+        print("PASS:", name, flush=True)
+    for name in ("coder_local_lb.py", "hermes_ollama_fleet.py"):
+        path = release / "lib" / name
+        compile(path.read_bytes(), str(path), "exec")
+    if run("git", "-C", release, "status", "--porcelain"):
+        raise RecoveryError("Regression tests modified recovery worktree")
+
+
+def prepare(args, state):
+    sha = run("git", "-C", args.repo, "rev-parse", "--verify", args.baseline + "^{commit}")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        raise RecoveryError("Invalid commit identity")
+    release = state / "releases" / sha
+    if not release.exists():
+        release.parent.mkdir(parents=True, exist_ok=True)
+        run("git", "-C", args.repo, "worktree", "add", "--detach", release, sha, timeout=180)
+    verify_release(release, sha)
+    atomic(state / "prepared.json", json.dumps({"sha": sha, "release": str(release)}, indent=2) + "\n")
+    print("PREPARED:", sha, release)
+    print("No running processes changed.")
+
+
+def load_prepared(state):
+    try:
+        prepared = json.loads((state / "prepared.json").read_text())
+        sha = prepared["sha"]
+        release = Path(prepared["release"])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise RecoveryError("Run prepare with a known-good commit first")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha) or release != state / "releases" / sha:
+        raise RecoveryError("Invalid prepared release record")
+    return sha, release
+
+
+def status(args, home, unit, state):
+    props = unit_properties(unit)
+    print("Host:", socket.gethostname(), "UID:", os.getuid())
+    print("Fleet:", home, "Unit:", unit)
+    for k in ("MainPID", "ActiveState", "KillMode"):
+        print(k + ":", props.get(k))
+    pid = int(props.get("MainPID", "0"))
+    if pid > 1:
+        try:
+            port = router_port(home, args.router_port, pid)
+            listening, connections = listener_and_connections(socket_rows(), pid, port)
+            print("Router listener owned:", listening, "Owned TCP connections:", connections)
+            print("Router health:", json.dumps(health(port), sort_keys=True))
+        except RecoveryError as e:
+            print("Router status unavailable:", e)
+    outside = external_gateways(home, props.get("ControlGroup", ""))
+    print("Same-home gateways outside fleet service:", outside)
+    if outside:
+        print("WARNING: Existing gateway may survive a fleet restart; resolve gateway ownership before activation.")
+    try:
+        sha, release = load_prepared(state)
+        print("Prepared revision:", sha, release)
+    except RecoveryError:
+        print("Prepared revision: none")
+    print("Health is not evidence of a successful manager turn.")
+
+
+def wait_gateway_exit(home, seconds, clock=time.monotonic, sleep=time.sleep):
+    deadline = clock() + seconds
+    while True:
+        remaining = fleet_gateway_processes(home)
+        if not remaining or clock() >= deadline:
+            return remaining
+        sleep(1)
+
+
+def terminate_external_gateway(pid, home):
+    """Escalate only an explicitly identified user-session gateway, using a pidfd.
+
+    Run the gateway's Python interpreter because the system Python may be 3.8.
+    Never signal a service-owned gateway or retry against new replacement PIDs.
+    """
+    proc = Path("/proc") / str(pid)
+    try:
+        executable = (proc / "exe").resolve(strict=True)
+    except FileNotFoundError:
+        return
+    if not executable.name.startswith("python"):
+        raise RecoveryError("Unexpected gateway executable; no forced termination")
+    program = r'''
+import os, select, signal, sys
+from pathlib import Path
+pid, home = int(sys.argv[1]), sys.argv[2]
+proc = Path("/proc") / str(pid)
+if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+    raise SystemExit("No PID-bound signalling support; refusing forced termination")
+try:
+    fd = os.pidfd_open(pid)
+except ProcessLookupError:
+    sys.exit(0)
+try:
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    if poll.poll(0):
+        sys.exit(0)
+    if proc.stat().st_uid != os.getuid():
+        raise SystemExit("Gateway UID mismatch")
+    argv = (proc / "cmdline").read_bytes().split(b"\0")
+    env = (proc / "environ").read_bytes().split(b"\0")
+    groups = [line.split(":", 2)[-1] for line in (proc / "cgroup").read_text().splitlines()]
+    if os.fsencode("HERMES_HOME=" + home) not in env or not any(
+        a == b"gateway" and i+1 < len(argv) and argv[i+1] == b"run"
+        for i, a in enumerate(argv)
+    ):
+        raise SystemExit("Gateway identity changed")
+    if not any("/session-" in g and ".scope" in g for g in groups):
+        raise SystemExit("Not an identified user login-session gateway; resolve its supervisor first")
+    if any(any(part.endswith(".service") for part in g.split("/") if not part.startswith("user@")) for g in groups):
+        raise SystemExit("Service-owned gateway; refusing forced termination")
+    for sig, timeout in ((signal.SIGTERM, 60000), (signal.SIGKILL, 15000)):
+        try:
+            signal.pidfd_send_signal(fd, sig)
+        except ProcessLookupError:
+            break
+        print("Sent", sig.name, "to verified gateway", pid, flush=True)
+        if poll.poll(timeout):
+            break
+    else:
+        raise SystemExit("Gateway did not exit")
+finally:
+    os.close(fd)
+'''
+    result = subprocess.run([str(executable), "-I", "-S", "-c", program, str(pid), str(home)],
+                            timeout=90)
+    if result.returncode:
+        raise RecoveryError("Scoped gateway termination refused or failed")
+
+
+def cold_handoff(home, unit):
+    # The fleet and its retry loop must be stopped before handing off the
+    # gateway. Do not restart an old release or chase a respawning gateway.
+    props = unit_properties(unit)
+    if props.get("ActiveState") != "inactive" or int(props.get("MainPID", "0")) != 0:
+        raise RecoveryError("Fleet has not stopped; refusing gateway handoff")
+    existing = fleet_gateway_processes(home)
+    if existing:
+        original = {pid for pid, _ in existing}
+        hermes = Path.home() / ".local/bin/hermes"
+        if not hermes.is_file() or not os.access(hermes, os.X_OK):
+            raise RecoveryError("Native Hermes executable not found")
+        env = dict(os.environ, HERMES_HOME=str(home), HERMES_KANBAN_HOME=str(home))
+        for key in ("HERMES_PROFILE", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+            env.pop(key, None)
+        result = subprocess.run([str(hermes), "gateway", "stop", "--yes"],
+                                env=env, timeout=90)
+        if result.returncode:
+            print("Native stop returned", result.returncode, "; checking live ownership.", flush=True)
+        remaining = wait_gateway_exit(home, 45)
+        for pid, _ in remaining:
+            if pid not in original:
+                raise RecoveryError("New gateway appeared while fleet stopped; close auto-start clients or resolve other supervisor")
+            terminate_external_gateway(pid, home)
+    # Require a quiet interval, not just a single empty process snapshot.
+    for _ in range(5):
+        if fleet_gateway_processes(home):
+            raise RecoveryError("Gateway appeared while fleet stopped; no replacement fleet started")
+        props = unit_properties(unit)
+        if props.get("ActiveState") != "inactive" or int(props.get("MainPID", "0")) != 0:
+            raise RecoveryError("Fleet restarted externally during maintenance")
+        time.sleep(1)
+
+
+def activate(args, home, unit, state):
+    if not args.checkpointed:
+        if not getattr(args, "accept_uncheckpointed", False) or not args.interrupt_active:
+            raise RecoveryError("Checkpoint work first, or explicitly accept uncheckpointed work loss with --accept-uncheckpointed --interrupt-active")
+        print("WARNING: Experimental checkpoints are unverified; operator accepts interruption and loss of in-flight work.", flush=True)
+    sha, release = load_prepared(state)
+    verify_release(release, sha)
+    props = unit_properties(unit)
+    pid = int(props.get("MainPID", "0"))
+    if props.get("ActiveState") != "active" or pid <= 1:
+        raise RecoveryError("Expected a running fleet service; manual recovery required for a stopped service")
+    if props.get("KillMode") != "control-group":
+        raise RecoveryError("Unexpected service KillMode; inspect manually")
+    proc = Path("/proc") / str(pid)
+    if proc.stat().st_uid != os.getuid():
+        raise RecoveryError("Service process is not owned by this user")
+    argv = [os.fsdecode(x) for x in (proc / "cmdline").read_bytes().split(b"\0") if x]
+    newargv = replacement_argv(argv, (proc / "exe").resolve(), home, release)
+    port = router_port(home, args.router_port, pid)
+    takeover = getattr(args, "cold_takeover", False)
+    if takeover and not args.interrupt_active:
+        raise RecoveryError("--cold-takeover requires --interrupt-active")
+    outside = external_gateways(home, props.get("ControlGroup", ""))
+    if outside and not takeover:
+        raise RecoveryError("Same-home gateway(s) outside fleet service: {}. Resolve ownership or explicitly use --cold-takeover.".format(outside))
+    listening, connections = listener_and_connections(socket_rows(), pid, port)
+    if not listening:
+        raise RecoveryError("Service does not own the expected router listener")
+    if connections and not args.interrupt_active:
+        raise RecoveryError("Existing TCP connections: {}. No restart. Only use --interrupt-active after accepting loss of in-flight inference.".format(connections))
+
+    config = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).absolute()
+    dropin = config / "systemd/user" / (unit + ".d") / "90-pushbutton-recovery.conf"
+    if dropin.is_symlink():
+        raise RecoveryError("Refusing symlinked service override")
+    previous = dropin.read_text() if dropin.exists() else None
+    backup = state / ("activation-" + str(time.time_ns()))
+    backup.mkdir()
+    atomic(backup / "manifest.json", json.dumps({
+        "old_pid": pid, "sha": sha, "dropin": str(dropin),
+        "previous_override": previous, "old_execstart": props.get("ExecStart"),
+    }, indent=2) + "\n")
+    print("Activation record:", backup, flush=True)
+    atomic(dropin, "[Service]\nExecStart=\nExecStart=:" +
+           " ".join(systemd_quote(a) for a in newargv) + "\n")
+    try:
+        run("systemctl", "--user", "daemon-reload", timeout=30)
+        updated = unit_properties(unit)
+        if str(release / "lib/hermes_ollama_fleet.py") not in updated.get("ExecStart", ""):
+            raise RecoveryError("Effective ExecStart did not select the recovery worktree")
+        if int(updated.get("MainPID", "0")) != pid:
+            raise RecoveryError("Service PID changed during preflight")
+        if not takeover and external_gateways(home, updated.get("ControlGroup", "")):
+            raise RecoveryError("A gateway outside the fleet service appeared during preflight")
+        still_listening, count = listener_and_connections(socket_rows(), pid, port)
+        if not still_listening or (count and not args.interrupt_active):
+            raise RecoveryError("Live connection state changed during preflight")
+    except BaseException:
+        if previous is None:
+            dropin.unlink()
+        else:
+            atomic(dropin, previous)
+        run("systemctl", "--user", "daemon-reload", timeout=30)
+        raise
+
+    print("Restarting the selected user fleet service; in-flight inference may be lost.", flush=True)
+    # From this point onward never auto-restart the old, potentially broken
+    # checkout. The explicit activation record permits operator-directed rollback.
+    if takeover:
+        print("Stopping fleet first to quiesce gateway restart loop.", flush=True)
+        run("systemctl", "--user", "stop", unit, timeout=240)
+        cold_handoff(home, unit)
+        print("Starting verified release after gateway handoff.", flush=True)
+        run("systemctl", "--user", "start", unit, timeout=180)
+    else:
+        run("systemctl", "--user", "restart", unit, timeout=180)
+    deadline = time.monotonic() + args.timeout
+    verified_samples = 0
+    while time.monotonic() < deadline:
+        props = unit_properties(unit)
+        newpid = int(props.get("MainPID", "0"))
+        if newpid > 1 and newpid != pid and props.get("ActiveState") == "active":
+            listening, _ = listener_and_connections(socket_rows(), newpid, port)
+            if listening:
+                h = health(port)
+                owned_gateways = fleet_gateway_processes(home)
+                group = props.get("ControlGroup", "")
+                gateway_ok = (not takeover or (bool(group) and bool(owned_gateways)
+                              and not any(not any(g == group or g.startswith(group + "/")
+                                                  for g in groups) for _, groups in owned_gateways)))
+                try:
+                    ready_ok = read_ready(home).get("pid") == newpid
+                except RecoveryError:
+                    ready_ok = False
+                if (isinstance(h, dict) and h.get("status") == "ok" and
+                    h.get("max_per_backend") == 1 and "client_cancellations" in h
+                    and h.get("available_replicas", 0) > 0
+                    and gateway_ok and (ready_ok or not takeover)):
+                    verified_samples += 1
+                    if takeover and verified_samples < 3:
+                        time.sleep(5)
+                        continue
+                    print("LIVE ROUTER PATCHES ACTIVE:", newpid, json.dumps(h, sort_keys=True))
+                    atomic(state / "active.json", json.dumps({"sha": sha, "pid": newpid, "release": str(release)}) + "\n")
+                    print("Gateway/manager recovery is separate; verify a successful real turn.")
+                    return
+        verified_samples = 0
+        time.sleep(5)
+    raise RecoveryError("Activation did not verify before deadline. Inspect service journal and activation record; no automatic rollback to untested code.")
+
+
+def gateway(args, home):
+    if not args.checkpointed:
+        raise RecoveryError("Explicit --checkpointed required: gateway restart can interrupt turns")
+    ready = read_ready(home)
+    hermes = Path(ready.get("hermes", ""))
+    if not hermes.is_absolute() or not hermes.is_file() or not os.access(hermes, os.X_OK):
+        raise RecoveryError("Cannot identify the native Hermes executable")
+    env = dict(os.environ, HERMES_HOME=str(home))
+    help_text = run(hermes, "gateway", "restart", "--help", env=env)
+    if "--detach" not in help_text:
+        raise RecoveryError("Installed Hermes does not advertise detached restart; use its supported operator procedure")
+    # Native ownership checks decide whether an external supervisor can restart.
+    # Never fall back to SIGKILL, pkill, or launching a competing gateway.
+    subprocess.run([str(hermes), "gateway", "restart", "--detach"], env=env, check=True)
+    print("Native restart command returned. Verify fresh gateway identity and successful manager turn; restart may still be pending.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fleet-home", type=Path, default=Path.home() / ".local/state/pushbutton/hermes-main")
+    parser.add_argument("--repo", type=Path, default=Path.home() / ".local/share/pushbutton/PushbuttonLocalCoders")
+    parser.add_argument("--router-port", type=int)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", help="Inspect only")
+    p = sub.add_parser("prepare", help="Revalidate a known-good commit in an isolated worktree")
+    p.add_argument("--baseline", required=True, help="Local Git commit or ref containing both fixes and both regression tests")
+    p = sub.add_parser("activate", help="Explicit maintenance restart onto prepared release")
+    confirm = p.add_mutually_exclusive_group()
+    confirm.add_argument("--checkpointed", action="store_true", help="Confirm experiments checkpointed and new admissions paused")
+    confirm.add_argument("--accept-uncheckpointed", action="store_true", help="Explicitly accept loss of uncheckpointed work; requires --interrupt-active")
+    p.add_argument("--interrupt-active", action="store_true", help="Explicitly allow interrupting existing TCP/inference connections")
+    p.add_argument("--cold-takeover", action="store_true", help="Stop fleet before resolving external gateway; may forcibly terminate a verified login-session gateway")
+    p.add_argument("--timeout", type=int, default=900)
+    p = sub.add_parser("gateway", help="Native detached gateway restart; no fleet restart")
+    p.add_argument("--checkpointed", action="store_true")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    home = args.fleet_home.expanduser().absolute()
+    args.repo = args.repo.expanduser().absolute()
+    validate_home(home)
+    unit = unit_name(home)
+    state = Path.home() / ".local/state/pushbutton/recovery" / unit
+    if args.command == "status":
+        status(args, home, unit, state)
+        return
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "operator.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RecoveryError("Another recovery operation is running")
+        if args.command == "prepare":
+            prepare(args, state)
+        elif args.command == "activate":
+            if args.timeout < 10:
+                raise RecoveryError("Timeout must be at least 10 seconds")
+            activate(args, home, unit, state)
+        elif args.command == "gateway":
+            gateway(args, home)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RecoveryError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("STOP:", exc, file=sys.stderr)
+        sys.exit(1)
