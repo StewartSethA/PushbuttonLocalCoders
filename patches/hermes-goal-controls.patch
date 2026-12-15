@@ -276,3 +276,32 @@ new file mode 100644
 +    assert stale.state.turns_used == 3
 +    assert not command(stale, "budget 1000000").error
 +    assert goals.GoalManager("cas").state.turns_used == 3
+diff --git a/hermes_cli/gateway_automation.py b/hermes_cli/gateway_automation.py
+--- a/hermes_cli/gateway_automation.py
++++ b/hermes_cli/gateway_automation.py
+@@ -112,8 +112,11 @@
+         kwargs = {"max_turns": max_turns} if max_turns is not None else {}
+         return self._rpc("resume", reset_budget=reset_budget, **kwargs)
+ 
+-    def clear(self):
+-        self._rpc("clear")
++    def set_budget(self, max_turns):
++        return self._rpc("set_budget", max_turns)
++
++    def clear(self):
++        self._rpc("clear")
+ 
+     def mark_done(self, reason):
+         self._rpc("mark_done", reason)
+diff --git a/gateway/session_viewer_automation.py b/gateway/session_viewer_automation.py
+--- a/gateway/session_viewer_automation.py
++++ b/gateway/session_viewer_automation.py
+@@ -22,7 +22,7 @@
+ from persistence.core.errors import AuthorityRefusal
+ 
+ _CALLS = {
+-    "goal": frozenset({"state", "set", "pause", "resume", "clear", "mark_done", "add_subgoal", "remove_subgoal",
++    "goal": frozenset({"state", "set", "pause", "resume", "set_budget", "clear", "mark_done", "add_subgoal", "remove_subgoal",
+                        "clear_subgoals", "add_gate", "remove_gate", "clear_gates", "wait_on", "wait_on_session",
+                        "wait_for_seconds", "stop_waiting", "is_waiting", "evaluate_after_turn", "start_blocker_verify", "abandon_blocker_verify", "command"}),
+     "loop": frozenset({"state", "set", "pause", "resume", "clear", "fire_tick", "abandon_tick", "complete_tick",
