@@ -17,6 +17,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 TESTS = ("test_router_replica_capacity.py", "test_router_disconnect.py")
+INTEGRATED_TESTS = ("test_hermes_responsiveness.py", "test_hermes_fleet.py",
+                    "test_hermes_queue_patch.py", "test_hermes_research_share.py",
+                    "test_hermes_operator_audit.py", "test_hermes_recover.py")
 
 
 class RecoveryError(RuntimeError):
@@ -210,6 +213,18 @@ def validate_home(home):
         raise RecoveryError("Not a saved Pushbutton fleet: " + str(home))
 
 
+def release_tests(source, fleet):
+    """Recognize both supported router implementations, and require their tests."""
+    if "max_per_backend=1" not in fleet:
+        raise RecoveryError("Recovery revision does not enable per-replica capacity")
+    if all(marker in source for marker in ("class ReplicaCapacityExhausted", "def _watch_client_disconnect")):
+        return TESTS
+    if all(marker in source for marker in ("def watch_client(", "def note_client_cancel(",
+                                            "reserve_director", "self._max_per_backend")):
+        return INTEGRATED_TESTS
+    raise RecoveryError("Unrecognized router capacity/cancellation implementation")
+
+
 def verify_release(release, sha):
     if release.is_symlink() or not release.is_dir():
         raise RecoveryError("Missing recovery worktree; run prepare")
@@ -219,13 +234,9 @@ def verify_release(release, sha):
         raise RecoveryError("Recovery worktree is dirty; refusing to deploy")
     source = (release / "lib/coder_local_lb.py").read_text()
     fleet = (release / "lib/hermes_ollama_fleet.py").read_text()
-    for marker in ("class ReplicaCapacityExhausted", "def _watch_client_disconnect"):
-        if marker not in source:
-            raise RecoveryError("Recovery revision lacks " + marker)
-    if "max_per_backend=1" not in fleet:
-        raise RecoveryError("Recovery revision does not enable per-replica capacity")
+    tests = release_tests(source, fleet)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    for name in TESTS:
+    for name in tests:
         path = release / "tests" / name
         if not path.is_file():
             raise RecoveryError("Missing regression test " + name)

@@ -90,6 +90,17 @@ class RecoveryTests(unittest.TestCase):
                            interrupt_active=True), Path("/home/test"), "x", Path("/state"))
             load.assert_called_once()
 
+    def test_integrated_release_uses_integrated_tests(self):
+        root = path.parent
+        source = (root / "lib/coder_local_lb.py").read_text()
+        fleet = (root / "lib/hermes_ollama_fleet.py").read_text()
+        self.assertEqual(r.release_tests(source, fleet), r.INTEGRATED_TESTS)
+        self.assertEqual(r.release_tests("class ReplicaCapacityExhausted; def _watch_client_disconnect", fleet), r.TESTS)
+        with self.assertRaises(r.RecoveryError):
+            r.release_tests(source, "")
+        with self.assertRaises(r.RecoveryError):
+            r.release_tests("unknown", fleet)
+
     def test_atomic(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "nested" / "file"

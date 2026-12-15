@@ -102,6 +102,8 @@ class DisconnectTests(unittest.TestCase):
         while proxy.pool.inflight(url) and time.monotonic() < deadline:
             time.sleep(.02)
         self.assertEqual(proxy.pool.inflight(url), 0)
+        self.assertEqual(proxy.pool.stats()["client_cancellations"], 1)
+        self.assertEqual(proxy.pool.stats()["max_per_backend"], 1)
 
     def test_http_worker_lane_routes_only_to_worker(self):
         class Backend(BaseHTTPRequestHandler):

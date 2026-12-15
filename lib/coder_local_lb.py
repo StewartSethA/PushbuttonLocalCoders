@@ -71,6 +71,7 @@ class Pool:
         self._prefix = {} if least_busy and prefix_affinity else None
         self._hits = 0
         self._requests = 0
+        self._client_cancellations = 0
         self._unavailable = set()
         self._admission = threading.BoundedSemaphore(max_inflight) if max_inflight else None
 
@@ -179,9 +180,16 @@ class Pool:
             indices = range(len(self.backends)) if lane is None else self._indices(lane)
             return sum(id(self.backends[i]) not in self._unavailable for i in indices)
 
+    def note_client_cancel(self):
+        with self._lock:
+            self._client_cancellations += 1
+
     def stats(self):
         with self._lock:
-            return {"requests": self._requests, "prefix_affinity_hits": self._hits}
+            return {"requests": self._requests, "prefix_affinity_hits": self._hits,
+                    "max_per_backend": self._max_per_backend,
+                    "client_cancellations": self._client_cancellations,
+                    "director_reserved": self.reserve_director}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -265,6 +273,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (ConnectionResetError, BrokenPipeError, OSError):
                     pass
                 disconnected.set()
+                self.pool.note_client_cancel()
                 with socket_lock:
                     for sock in upstream:
                         try:
