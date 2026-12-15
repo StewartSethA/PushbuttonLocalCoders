@@ -1335,15 +1335,28 @@ def provision_background_supervisor(home, config, env, owner, source, pool):
 def start_research_snapshots(stack, home, owner, source):
     """Keep evidence export independent of model health and the gateway queue."""
     from hermes_research_share import snapshot, publish
+    from hermes_operator_audit import save_audit
+    import sqlite3
     _, saved, _ = read_fleet_config(home, owner, source)
     workspace = Path(saved.get("kanban", {}).get("default_workdir", str(Path.cwd()))).expanduser().resolve()
-    if not workspace.is_dir() or workspace in (Path.home(), Path("/")):
+    evidence_enabled = workspace.is_dir() and workspace not in (Path.home(), Path("/"))
+    if not evidence_enabled:
         print("Research snapshots skipped: choose a specific project workspace.", flush=True)
-        return
     storage = home / "research-share"
     stop_event = threading.Event()
     def run():
+        next_snapshot = 0
         while not stop_event.is_set():
+            try:
+                pending = save_audit(home)
+                if pending:
+                    print(f"Operator audit: {pending} unresolved or unsuccessful admissions; see private operator-audit/CURRENT.json.", flush=True)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error, TypeError) as exc:
+                print(f"Operator audit unavailable; will retry: {exc}", file=sys.stderr, flush=True)
+            if not evidence_enabled or time.monotonic() < next_snapshot:
+                stop_event.wait(30)
+                continue
+            next_snapshot = time.monotonic() + 900
             try:
                 directory = snapshot(workspace, storage)
                 print("Saved local research digest: " + str(directory), flush=True)
@@ -1358,7 +1371,7 @@ def start_research_snapshots(stack, home, owner, source):
                         print("Saved peer meta-summary: " + str(meta), flush=True)
             except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
                 print(f"Research snapshot failed; will retry: {exc}", file=sys.stderr, flush=True)
-            stop_event.wait(900)
+            stop_event.wait(30)
     thread = threading.Thread(target=run, name="pushbutton-research-snapshots", daemon=True)
     thread.start()
     stack.callback(stop_event.set)
