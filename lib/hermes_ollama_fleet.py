@@ -724,6 +724,9 @@ def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
               "max_spawn": spawn, "reconcile_orphans": True}
     if "default_workdir" not in previous:
         kanban["default_workdir"] = str(Path.cwd())
+    # A background board supervisor consumes durable events, not a foreground turn per card.
+    # Preserve explicit existing subscription preferences.
+    kanban["auto_subscribe_on_create"] = previous.get("auto_subscribe_on_create", False)
     write_fleet_config(home, {"kanban": kanban}, owner, source)
     for role, description in FLEET_ROLES.items():
         path = home / "profiles" / role
@@ -732,7 +735,11 @@ def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
         if not path.is_dir() or path.is_symlink():
             raise RuntimeError(f"Native Hermes did not create a local profile at {path}")
         # Refresh only fleet-owned settings; preserve user memory, skills and persona.
-        worker_config = dict(config, kanban={"dispatch_in_gateway": False})
+        worker_model = dict(config.get("model", {}))
+        if "base_url" in config.get("delegation", {}):
+            worker_model["base_url"] = config["delegation"]["base_url"]
+        worker_config = dict(config, model=worker_model,
+                             kanban={"dispatch_in_gateway": False, "auto_subscribe_on_create": False})
         write_fleet_config(path, worker_config, owner, source)
         soul = path / "SOUL.md"
         if not soul.exists() or not soul.stat().st_size:
@@ -997,7 +1004,7 @@ def systemd_service_state(ctl, unit, home=None):
 
 
 def refresh_managed_operator_defaults(home, owner, source):
-    """Use native steering by default, without altering an explicit operator choice.
+    """Use native interruption by default, without altering an explicit operator choice.
 
     Only the interactive fleet root is affected. Existing gateways may cache
     settings; this is not a live queue migration or an interruption request.
@@ -1006,7 +1013,7 @@ def refresh_managed_operator_defaults(home, owner, source):
     display = config.get("display", {})
     if not isinstance(display, dict):
         raise RuntimeError(f"Invalid display configuration in {home / 'config.yaml'}; preserved unchanged.")
-    defaults = {"busy_input_mode": "steer", "busy_ack_enabled": True}
+    defaults = {"busy_input_mode": "interrupt", "busy_ack_enabled": True}
     missing = {key: value for key, value in defaults.items() if key not in display}
     if missing:
         write_fleet_config(home, {"display": missing}, owner, source)
@@ -1548,7 +1555,8 @@ def run(args, stack):
     stack.callback(router.server_close)
     router.pool = Pool([{"model": args.model, "alias": served, "url": url, "context_length": args.context}
                         for url, served in zip(urls, served_models)], least_busy=True, prefix_affinity=True,
-                       max_inflight=1 if shared else None)
+                       max_inflight=1 if shared else None, max_per_backend=1,
+                       reserve_director=persistent and len(urls) > 1, wait_timeout=120)
     if persistent:
         for worker in workers[keep:coding_slots]:
             router.pool.set_available(worker.url, False)
@@ -1557,11 +1565,14 @@ def run(args, stack):
     threading.Thread(target=router.serve_forever, daemon=True).start()
     stack.callback(router.shutdown)
     coder_url = f"http://127.0.0.1:{router.server_port}/v1"
+    worker_url = f"http://127.0.0.1:{router.server_port}/worker/v1" if router.pool.reserve_director else coder_url
+    if persistent and not router.pool.reserve_director:
+        print("Only one coding replica: independent interactive inference capacity is unavailable.", flush=True)
     config = {
         "model": {"provider": "custom", "default": args.model, "base_url": coder_url,
                   "api_mode": "chat_completions", "context_length": args.context,
                   "ollama_num_ctx": args.context},
-        "delegation": {"model": args.model, "base_url": coder_url,
+        "delegation": {"model": args.model, "base_url": worker_url,
                        "max_concurrent_children": max(1, len(urls) - 1), "max_spawn_depth": 1},
         "approvals": {"mode": "smart"},
         "auxiliary": {"approval": {"provider": "ollama", "model": approval_model,
