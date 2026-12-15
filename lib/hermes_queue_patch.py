@@ -22,6 +22,13 @@ NEW = (
     "tests/gateway/test_pushbutton_queue_policy.py",
 )
 TARGETS = EXISTING + NEW
+GOAL_PATCHES = {
+    "0d1146454c1f98757ec420f14ab480c29dc8367e": "hermes-goal-controls-0d114645.patch",
+    "f53fea45ee6e5a74cd44d80b1ee448a0a74877dd": "hermes-goal-controls.patch",
+}
+GOAL_EXISTING = ("hermes_cli/goal_command.py", "hermes_cli/goals/manager.py",
+                 "hermes_cli/gateway_automation.py", "gateway/session_viewer_automation.py")
+GOAL_NEW = ("tests/hermes_cli/test_pushbutton_goal_controls.py",)
 
 
 def git(source, *args):
@@ -36,16 +43,19 @@ def read_target(source, name):
     return path.read_bytes() if path.exists() else None
 
 
-def inspect(source):
+def inspect(source, *, goal=False):
     """Compare exact upstream and expected patched bytes, not fuzzy context."""
     revision = git(source, "rev-parse", "HEAD").decode().strip()
-    if revision not in PATCHES:
+    mapping = GOAL_PATCHES if goal else PATCHES
+    existing, new = (GOAL_EXISTING, GOAL_NEW) if goal else (EXISTING, NEW)
+    targets = existing + new
+    if revision not in mapping:
         raise RuntimeError("Unsupported Hermes revision: " + revision)
-    patch = ROOT / "patches" / PATCHES[revision]
+    patch = ROOT / "patches" / mapping[revision]
     with tempfile.TemporaryDirectory(prefix="hermes-queue-policy-") as temp:
         stage = Path(temp)
-        original = {name: git(source, "show", f"HEAD:{name}") for name in EXISTING}
-        original.update({name: None for name in NEW})
+        original = {name: git(source, "show", f"HEAD:{name}") for name in existing}
+        original.update({name: None for name in new})
         # No active source or database changes during staging.
         for name, content in original.items():
             if content is not None:
@@ -54,19 +64,19 @@ def inspect(source):
                 path.write_bytes(content)
         git(stage, "apply", "--check", str(patch))
         git(stage, "apply", str(patch))
-        patched = {name: read_target(stage, name) for name in TARGETS}
+        patched = {name: read_target(stage, name) for name in targets}
         for name, content in patched.items():
             if content is None:
                 raise RuntimeError("Missing staged target: " + name)
             compile(content, name, "exec")
-    live = {name: read_target(source, name) for name in TARGETS}
+    live = {name: read_target(source, name) for name in targets}
     if live == original:
         return revision, patch, "clean"
     if live == patched:
         return revision, patch, "patched"
-    changed = [name for name in TARGETS if live[name] not in (original[name], patched[name])]
+    changed = [name for name in targets if live[name] not in (original[name], patched[name])]
     raise RuntimeError("Mixed or locally modified patch targets; refusing to overwrite: "
-                       + ", ".join(changed or TARGETS))
+                       + ", ".join(changed or targets))
 
 
 def active_owners(proc=Path("/proc")):
@@ -121,16 +131,44 @@ def change(source, action, offline=False):
     return verified
 
 
+def change_bundle(source, action, offline=False):
+    """Both non-overlapping native repairs, exact source verification and one apply."""
+    queue = inspect(source)
+    goal = inspect(source, goal=True)
+    print(f"Hermes revision: {queue[0]}; queue policy: {queue[2]}; goal controls: {goal[2]}")
+    if action == "check":
+        return (queue[2], goal[2])
+    target = "patched" if action == "apply" else "clean"
+    needed = [str(item[1]) for item in (queue, goal) if item[2] != target]
+    if not needed:
+        return (target, target)
+    if not offline:
+        raise RuntimeError("Mutations require --offline-maintenance and disabled automatic respawn")
+    owners = active_owners()
+    if owners:
+        raise RuntimeError("Possible live Hermes owners; refusing to mutate: " + ", ".join(owners))
+    args = ["apply"] + (["--reverse"] if action == "rollback" else [])
+    git(source, *args, "--check", *needed)
+    git(source, *args, *needed)
+    verified = (inspect(source)[2], inspect(source, goal=True)[2])
+    if verified != (target, target):
+        raise RuntimeError("Unexpected bundle state; inspect manually")
+    print("Verified native queue and goal bundle: " + target)
+    return verified
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("check", "apply", "rollback"), nargs="?", default="check")
     parser.add_argument("--source", type=Path, default=Path(
         os.environ.get("HERMES_INSTALL_DIR", str(Path.home() / ".hermes/hermes-agent"))))
+    parser.add_argument("--bundle", action="store_true", help="Manage both native queue and goal repairs together")
     parser.add_argument("--offline-maintenance", action="store_true",
                         help="Confirm all users of this source and their automatic respawn are stopped")
     args = parser.parse_args()
     try:
-        change(args.source.expanduser().resolve(), args.action, args.offline_maintenance)
+        operation = change_bundle if args.bundle else change
+        operation(args.source.expanduser().resolve(), args.action, args.offline_maintenance)
     except (OSError, RuntimeError, subprocess.CalledProcessError, SyntaxError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError):
