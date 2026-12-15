@@ -231,6 +231,9 @@ class FleetTest(unittest.TestCase):
                 config = json.loads((home / "config.yaml").read_text())
                 self.assertEqual(config["goals"], {"max_turns": 1000000, "other": True})
                 self.assertEqual(config["kanban"]["max_spawn"], 4)
+                self.assertEqual(config["display"], {"busy_input_mode": "steer", "busy_ack_enabled": True})
+                self.assertNotIn("display", json.loads((profile / "config.yaml").read_text()))
+                self.assertNotIn("display", json.loads((unmanaged / "config.yaml").read_text()))
                 self.assertEqual(json.loads((profile / "config.yaml").read_text())["goals"]["max_turns"], 1000000)
                 self.assertEqual(json.loads((unmanaged / "config.yaml").read_text())["goals"]["max_turns"], 42)
                 # Normal persistent startup must also attach, even with changed settings.
@@ -243,6 +246,32 @@ class FleetTest(unittest.TestCase):
                 self.assertTrue(all(c.args[0][2] in ("show", "show-environment")
                                     for c in call.call_args_list))
                 self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui", "--resume", "latest"])
+
+    def test_operator_defaults_preserve_explicit_settings_and_are_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fleet.write_fleet_config(home, {"display": {"busy_input_mode": "queue",
+                                                         "busy_ack_enabled": False,
+                                                         "other": "keep"}})
+            path = home / "config.yaml"
+            original = path.read_bytes()
+            fleet.refresh_managed_operator_defaults(home, home, home)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(home.glob("config.before-resume-*")), [])
+
+    def test_operator_defaults_preserve_other_display_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fleet.write_fleet_config(home, {"display": {"other": "keep"}})
+            fleet.refresh_managed_operator_defaults(home, home, home)
+            path = home / "config.yaml"
+            self.assertEqual(json.loads(path.read_text())["display"], {
+                "other": "keep", "busy_input_mode": "steer", "busy_ack_enabled": True})
+            original = path.read_bytes()
+            backups = list(home.glob("config.before-resume-*"))
+            fleet.refresh_managed_operator_defaults(home, home, home)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(home.glob("config.before-resume-*")), backups)
 
     def test_live_worker_control_pauses_and_restores_without_restart(self):
         from types import SimpleNamespace
@@ -846,6 +875,8 @@ config = json.loads((home / "config.yaml").read_text())
 assert config["delegation"]["max_concurrent_children"] == 14
 assert config["model"]["context_length"] == config["model"]["ollama_num_ctx"] == 65536
 assert config["goals"]["max_turns"] == 1000000
+assert config["display"]["busy_input_mode"] == "steer"
+assert config["display"]["busy_ack_enabled"] is True
 assert config["checkpoints"]["enabled"] is False
 def query(url):
     return json.load(urlopen(url + "/chat/completions", data=b"{}"))["gpu"]

@@ -1,0 +1,278 @@
+diff --git a/hermes_cli/goal_command.py b/hermes_cli/goal_command.py
+--- a/hermes_cli/goal_command.py
++++ b/hermes_cli/goal_command.py
+@@ -46,7 +46,22 @@
+ 
+ 
+ # Most turns one ``/goal continue <N>`` round may grant.
+-_MAX_CONTINUE_TURNS = 1000
++_MAX_CONTINUE_TURNS = 1000
++_MAX_EXPLICIT_GOAL_TURNS = 1_000_000
++
++
++def _parse_budget(text):
++    if not re.fullmatch(r"[0-9]{1,7}", text) or not 1 <= int(text) <= _MAX_EXPLICIT_GOAL_TURNS:
++        raise ValueError(f"turn budget must be 1-{_MAX_EXPLICIT_GOAL_TURNS}")
++    return int(text)
++
++
++def _budget(mgr, arg):
++    """Change the existing budget without replacing the objective or resetting progress."""
++    if not arg:
++        return GoalCommandResult("Usage: /goal budget <N>", error=True)
++    state = mgr.set_budget(_parse_budget(arg))
++    return GoalCommandResult(f"Goal budget updated: {state.turns_used}/{state.max_turns} turns; {state.status}.")
+ 
+ 
+ def _resume(mgr, arg, render):
+@@ -168,7 +183,7 @@
+ _RESUME_VERBS = frozenset({"resume", "continue", "unpause"})
+ _TURN_COUNT = re.compile(r"[+-]?\d+")
+ # First words that make a command goal control (the gateway busy path dispatches these).
+-_CONTROL_FIRST_WORDS = _BARE_CONTROL_VERBS | {"wait", "gate", *_SUBGOAL_HANDLERS}
++_CONTROL_FIRST_WORDS = _BARE_CONTROL_VERBS | {"wait", "gate", "budget", *_SUBGOAL_HANDLERS}
+ 
+ 
+ def _bare_control(mgr, verb, rest, render):
+@@ -198,7 +213,7 @@
+         return GoalCommandResult(f"/goal gate {operation}: {exc}", error=True)
+ 
+ 
+-def _set(mgr, arg, *, drafting, last_user_message, render, progress):
++def _set(mgr, arg, *, drafting, last_user_message, render, progress, max_turns=None):
+     if drafting:
+         if not arg:
+             return GoalCommandResult("Usage: /goal draft <objective in plain language>", error=True)
+@@ -214,7 +229,10 @@
+         headline, contract = goals.parse_contract(arg)
+         contract = contract if not contract.is_empty() else None
+     previous = mgr.state.goal if mgr.has_goal() else ""
+-    state = mgr.set(headline or arg, contract=contract)
++    options = {"contract": contract}
++    if max_turns is not None:
++        options["max_turns"] = max_turns
++    state = mgr.set(headline or arg, **options)
+     output = render("gateway.goal.set", "⊙ Goal set ({budget}-turn budget): {goal}",
+                     budget=state.max_turns, goal=state.goal)
+     if previous and previous != state.goal:
+@@ -270,7 +288,24 @@
+             # Verbatim goal text for goals that start with a control word (`/goal -- pause the cron`).
+             return _set(mgr, rest, drafting=False, last_user_message=last_user_message,
+                         render=render, progress=progress)
+-        if handler := _EXACT_HANDLERS.get(arg.lower()):
++        if verb == "budget":
++            prefix = "/goal budget"
++            return _budget(mgr, rest)
++        if verb == "--turns" or verb.startswith("--turns="):
++            # Only a leading flag is special; /goal -- preserves literal objective text.
++            if verb == "--turns":
++                pieces = rest.split(None, 1)
++                count = pieces[0] if pieces else ""
++                objective = pieces[1] if len(pieces) > 1 else ""
++            else:
++                count = tokens[0].partition("=")[2]
++                objective = rest
++            budget = _parse_budget(count)
++            if not objective.strip():
++                raise ValueError("--turns requires an objective")
++            return _set(mgr, objective, drafting=False, last_user_message=last_user_message,
++                        render=render, progress=progress, max_turns=budget)
++        if handler := _EXACT_HANDLERS.get(arg.lower()):
+             return handler(mgr, "", render)
+         # A count, signed or not, is a count: `continue -1` is refused, never a bare resume.
+         if verb in _RESUME_VERBS and _TURN_COUNT.fullmatch(rest):
+diff --git a/hermes_cli/goals/manager.py b/hermes_cli/goals/manager.py
+--- a/hermes_cli/goals/manager.py
++++ b/hermes_cli/goals/manager.py
+@@ -149,7 +149,9 @@
+     "only they can (sign in, provide a key or file, make a decision), after "
+     "which the agent could carry on.\n"
+     "Return BLOCKED or NEEDS_USER with the reason describing what is blocking. "
+-    "Neither is a completion — never return them for a goal that was achieved.\n"
++    "Neither is a completion — never return them for a goal that was achieved.\n"
++    "A blocked subtask is not a blocked objective. If another independent step is available, "
++    "return CONTINUE; if remaining progress depends on running delegated work, return WAIT.\n"
+     "When the block is an error the agent hit (an HTTP status, an API, "
+     "sign-in or token failure), quote the error text verbatim in the reason "
+     "and attribute it only to a provider, service or credential the response "
+@@ -1219,7 +1221,7 @@
+ 
+ def _identity(state: GoalState) -> tuple:
+     """What a slow judge's save must still match: the same goal, in the same round."""
+-    return (state.created_at, state.goal, state.round)
++    return (state.created_at, state.goal, state.round, state.max_turns, state.status)
+ 
+ 
+ class GoalManager:
+@@ -1234,7 +1236,7 @@
+         self.session_id = session_id
+         self.default_max_turns = int(default_max_turns or DEFAULT_MAX_TURNS)
+         self._state: Optional[GoalState] = load_goal(session_id)
+-        self._judged: Optional[tuple[float, str]] = None
++        self._judged: Optional[tuple] = None
+         self.superseded = False
+ 
+     @contextlib.contextmanager
+@@ -1360,7 +1362,31 @@
+         )
+         return self._save()
+ 
+-    def set_contract(self, contract: GoalContract) -> Optional[GoalState]:
++    def set_budget(self, max_turns: int) -> GoalState:
++        """Change only the existing budget; a manual pause stays paused."""
++        state = self._require_goal()
++        if not 1 <= max_turns <= 1_000_000:
++            raise ValueError("turn budget must be 1-1000000")
++        if max_turns < state.turns_used:
++            raise ValueError("turn budget cannot be less than turns already used")
++        if state.max_turns == max_turns:
++            return state
++        # Compare and swap the exact persisted state. A concurrent judge or operator
++        # update must not lose progress, change a pause, or replace an objective.
++        db, key = _get_session_db(), _meta_key(self.session_id)
++        raw = db.state_meta.get(key) if db is not None else None
++        current = GoalState.from_json(raw) if raw else None
++        if current is None or current.to_json() != state.to_json():
++            self.refresh()
++            raise RuntimeError("goal changed concurrently; retry the budget command")
++        current.max_turns = max_turns
++        if not db.state_meta.replace(key, raw, current.to_json()):
++            self.refresh()
++            raise RuntimeError("goal changed concurrently; retry the budget command")
++        self._state = current
++        return current
++
++    def set_contract(self, contract: GoalContract) -> Optional[GoalState]:
+         """Attach or replace the completion contract on the active goal."""
+         if self._state is None:
+             return None
+@@ -1840,8 +1866,15 @@
+ 
+         # BLOCKED / NEEDS_USER are NOT done: pause with the judge's reason instead of burning turns or
+         # waving the goal through (#100954). Only a needs-user pause re-checks its blocker by itself.
+-        if verdict == "needs_user":
+-            state.blocker_checks, state.next_blocker_check_at = 0, time.time() + BLOCKER_RECHECK_DELAYS[0]
++        if verdict in {"needs_user", "blocked"} and active_delegations > 0:
++            # Keep the objective alive while its own delegated batches may produce
++            # evidence. The normal bounded wait releases on a batch result or timeout.
++            # Do not evade the explicit budget, gates, or manual pause.
++            if state.turns_used >= state.max_turns:
++                return self._budget_pause(state, verdict, reason)
++            return self._apply_wait_directive({"seconds": 600}, reason, active_delegations=active_delegations)
++        if verdict == "needs_user":
++            state.blocker_checks, state.next_blocker_check_at = 0, time.time() + BLOCKER_RECHECK_DELAYS[0]
+             return self._pause_decision(
+                 f"{NEEDS_USER_PAUSE_PREFIX}{reason}", verdict, reason,
+                 f"⏸ Goal waiting on you — paused: {reason} Reply once it's done and I'll check and resume, "
+diff --git a/tests/hermes_cli/test_pushbutton_goal_controls.py b/tests/hermes_cli/test_pushbutton_goal_controls.py
+new file mode 100644
+--- /dev/null
++++ b/tests/hermes_cli/test_pushbutton_goal_controls.py
+@@ -0,0 +1,107 @@
++"""Regression tests for explicit budgets and productive delegation waits."""
++import pytest
++
++from hermes_cli.goal_command import dispatch_goal_command, is_goal_control
++from hermes_cli.goals import manager as goals
++from tests.hermes_cli.test_goals import hermes_home
++
++
++def command(mgr, text):
++    return dispatch_goal_command(mgr, text, authorize_gate=lambda: None)
++
++
++@pytest.mark.parametrize("flag", ["--turns 100000", "--turns=100000"])
++def test_explicit_budget_persists(hermes_home, flag):
++    mgr = goals.GoalManager("budget-create", default_max_turns=20)
++    assert not command(mgr, flag + " discover facts").error
++    loaded = goals.GoalManager("budget-create")
++    assert loaded.state.goal == "discover facts"
++    assert loaded.state.max_turns == 100000
++    assert loaded.resume().max_turns == 100000
++
++
++def test_budget_change_preserves_paused_objective_and_progress(hermes_home):
++    mgr = goals.GoalManager("budget-update", default_max_turns=20)
++    mgr.set("--turns 100000 research")  # legacy literal text; preserve it
++    mgr.state.turns_used = 4
++    mgr.pause("user-paused")
++    previous = mgr.state.to_json()
++    assert is_goal_control("budget 1000000")
++    result = command(mgr, "budget 1000000")
++    assert not result.error, result.output
++    assert result.prompt is None
++    loaded = goals.GoalManager("budget-update")
++    assert loaded.state.max_turns == 1000000
++    loaded.state.max_turns = 20
++    assert loaded.state.to_json() == previous
++
++
++@pytest.mark.parametrize("text", ["--turns 0 hi", "--turns 1000001 hi", "--turns xyz hi",
++                                 "--turns 10", "budget 0", "budget 1000001"])
++def test_invalid_budget_preserves_goal(hermes_home, text):
++    mgr = goals.GoalManager("bad-budget")
++    mgr.set("old")
++    before = mgr.state.to_json()
++    assert command(mgr, text).error
++    assert mgr.state.to_json() == before
++
++
++def test_literal_flag_escape(hermes_home):
++    mgr = goals.GoalManager("literal")
++    assert not command(mgr, "-- --turns 100 text").error
++    assert mgr.state.goal == "--turns 100 text"
++
++
++@pytest.mark.parametrize("verdict", ["blocked", "needs_user"])
++def test_live_delegations_keep_objective_active(hermes_home, monkeypatch, verdict):
++    mgr = goals.GoalManager("delegations", default_max_turns=20)
++    mgr.set("research")
++    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: (verdict, "one branch", False, None, False))
++    decision = mgr.evaluate_after_turn("one branch blocked", active_delegations=2)
++    assert decision["status"] == "active"
++    assert decision["verdict"] == "wait"
++    assert not decision["should_continue"]
++    assert mgr.state.waiting_on_delegations == 2
++    assert not mgr.awaiting_user()
++    monkeypatch.setattr(goals, "count_active_delegations", lambda *a: 1)
++    assert not mgr.is_waiting()
++
++
++@pytest.mark.parametrize("verdict", ["blocked", "needs_user"])
++def test_no_delegations_preserves_real_pause(hermes_home, monkeypatch, verdict):
++    mgr = goals.GoalManager("blocked", default_max_turns=20)
++    mgr.set("research")
++    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: (verdict, "human required", False, None, False))
++    assert mgr.evaluate_after_turn("blocked")["status"] == "paused"
++
++
++def test_delegations_do_not_bypass_budget(hermes_home, monkeypatch):
++    mgr = goals.GoalManager("exhausted", default_max_turns=1)
++    mgr.set("research")
++    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("blocked", "blocked", False, None, False))
++    assert mgr.evaluate_after_turn("blocked", active_delegations=1)["status"] == "paused"
++
++def test_slow_judge_cannot_overwrite_updated_budget(hermes_home):
++    original = goals.GoalManager("race", default_max_turns=20)
++    original.set("same objective")
++    operator = goals.GoalManager("race")
++    with original.unless_replaced():
++        assert not command(operator, "budget 1000000").error
++        original.state.turns_used += 1
++        original._save()
++        assert original.superseded
++    persisted = goals.GoalManager("race").state
++    assert persisted.max_turns == 1000000
++    assert persisted.goal == "same objective"
++
++
++def test_budget_cas_rejects_stale_operator(hermes_home):
++    original = goals.GoalManager("cas", default_max_turns=20)
++    original.set("same objective")
++    stale = goals.GoalManager("cas")
++    original.state.turns_used = 3
++    original._save()
++    assert command(stale, "budget 1000000").error
++    assert stale.state.turns_used == 3
++    assert not command(stale, "budget 1000000").error
++    assert goals.GoalManager("cas").state.turns_used == 3

@@ -996,6 +996,24 @@ def systemd_service_state(ctl, unit, home=None):
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
+def refresh_managed_operator_defaults(home, owner, source):
+    """Use native steering by default, without altering an explicit operator choice.
+
+    Only the interactive fleet root is affected. Existing gateways may cache
+    settings; this is not a live queue migration or an interruption request.
+    """
+    _, config, _ = read_fleet_config(home, owner, source)
+    display = config.get("display", {})
+    if not isinstance(display, dict):
+        raise RuntimeError(f"Invalid display configuration in {home / 'config.yaml'}; preserved unchanged.")
+    defaults = {"busy_input_mode": "steer", "busy_ack_enabled": True}
+    missing = {key: value for key, value in defaults.items() if key not in display}
+    if missing:
+        write_fleet_config(home, {"display": missing}, owner, source)
+        print("Installed native operator-input defaults in saved fleet configuration; "
+              "running gateway and queued instructions were not modified.", flush=True)
+
+
 def refresh_managed_goal_budget(home, owner, source):
     """Apply the standing-goal default even when attaching to an older service.
 
@@ -1136,6 +1154,7 @@ def launch_persistent(args, argv):
     owner = Path(data["owner"])
     source = Path(data["source"])
     refresh_managed_goal_budget(home, owner, source)
+    refresh_managed_operator_defaults(home, owner, source)
     env = fleet_env(home, owner, source, data["coder_url"])
     launch = [data["hermes"]] + (["--tui"] if args.tui else [])
     if args.resume:
@@ -1557,6 +1576,7 @@ def run(args, stack):
     if deny:
         config["approvals"]["deny"] = list(dict.fromkeys(deny))
     write_fleet_config(home, config, hermes_owner, hermes_source)
+    refresh_managed_operator_defaults(home, hermes_owner, hermes_source)
     env = dict(os.environ, HERMES_HOME=str(home), OPENAI_API_KEY="pushbutton-local",
                OPENAI_BASE_URL=coder_url,
                PUSHBUTTON_HERMES_OWNER_HOME=str(hermes_owner),

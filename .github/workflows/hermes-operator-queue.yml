@@ -1,0 +1,84 @@
+name: Hermes operator queue patch
+on:
+  push:
+    paths:
+      - 'patches/hermes-operator-queue*.patch'
+      - 'tests/hermes_queue_policy_check.py'
+      - 'tests/test_hermes_queue_patch.py'
+      - 'lib/hermes_queue_patch.py'
+      - '.github/workflows/hermes-operator-queue.yml'
+  pull_request:
+    paths:
+      - 'patches/hermes-operator-queue*.patch'
+      - 'tests/hermes_queue_policy_check.py'
+      - 'tests/test_hermes_queue_patch.py'
+      - 'lib/hermes_queue_patch.py'
+      - '.github/workflows/hermes-operator-queue.yml'
+  workflow_dispatch:
+jobs:
+  isolated-policy:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: f53fea45ee6e5a74cd44d80b1ee448a0a74877dd
+            patch: patches/hermes-operator-queue.patch
+          - ref: 0d1146454c1f98757ec420f14ab480c29dc8367e
+            patch: patches/hermes-operator-queue-0d114645.patch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.ref }}
+          path: upstream
+      - name: Verify managed lifecycle and exact-source check
+        run: |
+          python3 tests/test_hermes_queue_patch.py
+          python3 lib/hermes_queue_patch.py check --source upstream
+      - name: Apply and compile in isolated checkout
+        run: |
+          git -C upstream apply --check "$PWD/${{ matrix.patch }}"
+          git -C upstream apply "$PWD/${{ matrix.patch }}"
+          python3 -m py_compile upstream/gateway/session_authority.py upstream/gateway/session_automation.py upstream/persistence/sqlite/authority/_admission_store.py upstream/persistence/authority/pushbutton_queue_policy.py upstream/tests/gateway/test_pushbutton_queue_policy.py
+      - name: Stress scheduling and bounded batch policy
+        run: python3 tests/hermes_queue_policy_check.py upstream
+  upstream-ledger:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: f53fea45ee6e5a74cd44d80b1ee448a0a74877dd
+            patch: patches/hermes-operator-queue.patch
+          - ref: 0d1146454c1f98757ec420f14ab480c29dc8367e
+            patch: patches/hermes-operator-queue-0d114645.patch
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.ref }}
+          path: upstream
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.12.13'
+          enable-cache: false
+      - name: Apply to isolated upstream and install locked test environment
+        working-directory: upstream
+        run: |
+          git apply --check "$GITHUB_WORKSPACE/${{ matrix.patch }}"
+          git apply "$GITHUB_WORKSPACE/${{ matrix.patch }}"
+          uv sync --locked --python 3.14 --group dev --extra all
+      - name: Real admission ledger and queue regressions
+        working-directory: upstream
+        env:
+          OPENAI_API_KEY: ''
+          OPENROUTER_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          uv run --no-sync python -m pytest -q tests/gateway/test_pushbutton_queue_policy.py
+          uv run --no-sync python -m pytest -q tests/gateway/test_admission_queue_cap.py
+          uv run --no-sync python -m pytest -q tests/gateway/test_goal_continuation_drain.py

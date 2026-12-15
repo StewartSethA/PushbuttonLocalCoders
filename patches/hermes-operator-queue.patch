@@ -1,0 +1,718 @@
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -1473,12 +1473,17 @@
+             # read validated (``head=``), so input or a cancel committed meanwhile is re-read, not lost.
+             pending = [admission_row(row) for row in await store.aio.admissions.list(session_id=ref.session_id)]
+             if any(row['status'] == 'unknown' for row in pending):
+                 raise AuthorityRefusal('unknown_execution')
+-            first = next((row for row in pending if row['status'] == 'queued'), None)
+-            from gateway.session_queue_hold import holds_head
+-            if holds_head(live, pending, first):
+-                return 'held', first
++            # Never bypass an explicit Stop hold, even when the scheduler reorders routine wakes.
++            from gateway.session_queue_hold import holds_head
++            held = next((row for row in pending if row['status'] == 'queued'
++                         and holds_head(live, pending, row)), None)
++            if held is not None:
++                return 'held', held
++            from persistence.authority.pushbutton_queue_policy import choose_head
++            session_record = await store.aio.sessions.get(ref.session_id)
++            first = choose_head(pending, session_record.runtime_generation if session_record else 0)
+             from gateway.config import Platform
+             if live.source.platform == Platform.LOCAL:
+                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
+                 # turn boundary.
+diff --git a/persistence/sqlite/authority/_admission_store.py b/persistence/sqlite/authority/_admission_store.py
+--- a/persistence/sqlite/authority/_admission_store.py
++++ b/persistence/sqlite/authority/_admission_store.py
+@@ -17,172 +17,177 @@
+ 
+ from persistence.authority.vocabulary import (
+     ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
+ from persistence.authority.admissions import raise_gate
+-from persistence.core.errors import AuthorityRefusal
+-
+-from ._admission_owner import authorize_admission, close_discarded_turn
+-from ._runtime import (
+-    _CANCEL_QUEUED,
+-    _admission,
+-    _epoch,
+-    _json,
+-    _requeue_transfer,
+-    _retire_admission_workers,
+-    _row,
+-    _session,
+-    _text,
+-    _sqlite_payload_json,
+-    _sqlite_text,
+-    check_replaced_input,
+-    compact_result,
+-    encode_result,
+-    replacement_binding,
+-    retry_terminal_admission,
+-    settle_steer_transfers,
+-    terminal_admission,
+-)
+-
+-__all__ = [
+-    "_ANY_HEAD",
+-    "_canonical_chain",
+-    "admit_session_input",
+-    "cancel_session_input",
+-    "claim_session_input",
+-    "find_session_admission",
+-    "get_session_admission",
+-    "latest_session_admission",
+-    "list_session_admissions",
+-    "recover_session_inputs",
+-    "rehome_queued_inputs",
+-    "resolve_unknown_session_input",
+-    "retarget_local_automation",
+-    "return_session_claim",
+-    "revert_steer_input",
+-    "settle_session_input",
+-    "steer_session_input",
+-]
+-
+-
+-logger = logging.getLogger("hermes_state")
+-
+-
+-def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: str,
+-                        request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
+-                        gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
+-                        hosted=None, fold=None) -> tuple[dict, bool]:
+-    """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
+-    attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
+-    existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay."""
+-    for value in (principal_id, session_id, request_id):
+-        _text(value)
+-    if intent not in ('queue', 'steer', 'redirect'):
+-        raise AuthorityRefusal('invalid_params')
+-    stored_payload = _sqlite_payload_json(payload)
+-    retired = retry_terminal_admission(holder, epoch=epoch, principal_id=principal_id, session_id=session_id,
+-        request_id=request_id, payload=payload, intent=intent)
+-    if retired is not None:
+-        return retired, False
+-    digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(stored_payload)), 'intent': intent})
+-    def write(conn):
+-        _epoch(conn, epoch)
+-        _session(conn, session_id)
+-        old = conn.execute('''SELECT * FROM session_admissions
+-            WHERE principal_id=? AND target_session_id=? AND request_id=?''', (principal_id, session_id, request_id)).fetchone()
+-        if old is not None:
+-            if old['payload_digest'] != digest:
+-                raise AuthorityRefusal('admission_conflict', **ADMITTED_REQUEST_CONFLICT)
+-            if replaces is not None:
+-                check_replaced_input(conn, replaces.admission_id,
+-                                     replacement_binding(principal_id, session_id, request_id))
+-            return _row(old), False
+-        queued = conn.execute('''SELECT COUNT(*) FROM session_admissions WHERE target_session_id=?
+-            AND status='queued' ''', (session_id,)).fetchone()[0]
+-        # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
+-        # input after Discard, so it must not grow without bound while nobody resolves it.
+-        if queued >= ADMISSION_QUEUE_MAX:
+-            logger.warning(
+-                'Admission refused (queue_full) for session %s: %d/%d queued (principal=%s)',
+-                session_id, queued, ADMISSION_QUEUE_MAX, principal_id,
+-            )
+-            raise AuthorityRefusal('queue_full')
+-        raise_gate(gate)
+-        authorize_admission(holder, conn, epoch=epoch, principal_id=principal_id, session_id=session_id,
+-                            request_id=request_id, replaces=replaces, supersedes=supersedes,
+-                            api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold)
+-        admission_id = uuid.uuid4().hex
+-        conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
+-            target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
+-            VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
+-            (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
+-        return _row(_admission(conn, admission_id)), True
+-    return holder._execute_write(write)
+-
+-
+-def get_session_admission(holder, *, admission_id: str) -> dict | None:
+-    with holder._read_ctx() as conn:
+-        row = conn.execute('SELECT * FROM session_admissions WHERE admission_id=?', (admission_id,)).fetchone()
+-        return _row(row if row is not None else terminal_admission(conn, admission_id))
+-
+-
+-def find_session_admission(holder, *, principal_id: str, session_id: str, request_id: str) -> dict | None:
+-    """The admission at its exact durable identity: the UNIQUE (principal, target, request) key."""
+-    with holder._read_ctx() as conn:
+-        return _row(conn.execute('SELECT * FROM session_admissions WHERE principal_id=? AND target_session_id=? '
+-                                 'AND request_id=?', (principal_id, session_id, request_id)).fetchone())
+-
+-
+-def list_session_admissions(holder, *, session_id: str, pending_only: bool = True) -> list[dict]:
+-    with holder._read_ctx() as conn:
+-        # Pending is an explicit index-range IN, not ``!='terminal'``: a negated status cannot
+-        # bound the (target, status, seq) index, so every probe scanned the session's history.
+-        sql = ("SELECT * FROM session_admissions WHERE target_session_id=? "
+-               + ("AND status IN ('queued','started','unknown') " if pending_only else "") + "ORDER BY seq")
+-        return [_row(row) for row in conn.execute(sql, (session_id,))]
+-
+-
+-_ADMISSION_STATUSES = ('queued', 'started', 'unknown', 'terminal')  # the table's status CHECK
+-
+-
+-def latest_session_admission(holder, *, session_id: str, payload_marker: str) -> dict | None:
+-    """The newest admission whose decoded payload holds the top-level key ``payload_marker``, stopping at the first
+-    match: a restored lane needs only its latest envelope, not the session's whole history. One newest-first stream
+-    per status, merged by ``seq``, so each walks the (target, status, seq) index with no sort."""
+-    sql = "SELECT * FROM session_admissions WHERE target_session_id=? AND status=? ORDER BY seq DESC"
+-    with holder._read_ctx() as conn:
+-        cursors = [conn.execute(sql, (session_id, status)) for status in _ADMISSION_STATUSES]
+-        try:
+-            rows = heapq.merge(*cursors, key=lambda row: row['seq'], reverse=True)
+-            return next((row for row in map(_row, rows)
+-                         if isinstance(row['payload'], dict) and payload_marker in row['payload']), None)
+-        finally:
+-            for cursor in cursors:  # before the connection goes back to the pool
+-                cursor.close()
+-
+-
+-_ANY_HEAD = object()
+-
+-
+-def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD) -> dict[str, Any] | Literal[False] | None:
+-    """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
+-    refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
+-    the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
+-    validate the row that is now first. The claimed row carries ``queued_owner_epoch``, the ``owner_epoch`` it held
+-    while queued."""
+-    def write(conn):
+-        _epoch(conn, epoch)
+-        raise_gate(gate)
+-        session = _session(conn, session_id)
+-        blocked = conn.execute("SELECT status FROM session_admissions WHERE target_session_id=? AND status IN ('started','unknown')", (session_id,)).fetchall()
+-        if any(row[0] == 'unknown' for row in blocked):
+-            raise AuthorityRefusal('unknown_execution')
+-        from ..workers._runtime_workers import worker_states
+-        workers = worker_states(conn, session_id)
+-        if 'unknown' in workers:
+-            raise AuthorityRefusal('unknown_execution')
+-        if blocked or workers:
+-            return None
+-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq LIMIT 1", (session_id,)).fetchone()
++from persistence.authority.pushbutton_queue_policy import admission_limit, choose_head
++from persistence.core.errors import AuthorityRefusal
++
++from ._admission_owner import authorize_admission, close_discarded_turn
++from ._runtime import (
++    _CANCEL_QUEUED,
++    _admission,
++    _epoch,
++    _json,
++    _requeue_transfer,
++    _retire_admission_workers,
++    _row,
++    _session,
++    _text,
++    _sqlite_payload_json,
++    _sqlite_text,
++    check_replaced_input,
++    compact_result,
++    encode_result,
++    replacement_binding,
++    retry_terminal_admission,
++    settle_steer_transfers,
++    terminal_admission,
++)
++
++__all__ = [
++    "_ANY_HEAD",
++    "_canonical_chain",
++    "admit_session_input",
++    "cancel_session_input",
++    "claim_session_input",
++    "find_session_admission",
++    "get_session_admission",
++    "latest_session_admission",
++    "list_session_admissions",
++    "recover_session_inputs",
++    "rehome_queued_inputs",
++    "resolve_unknown_session_input",
++    "retarget_local_automation",
++    "return_session_claim",
++    "revert_steer_input",
++    "settle_session_input",
++    "steer_session_input",
++]
++
++
++logger = logging.getLogger("hermes_state")
++
++
++def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: str,
++                        request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
++                        gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
++                        hosted=None, fold=None) -> tuple[dict, bool]:
++    """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
++    attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
++    existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay."""
++    for value in (principal_id, session_id, request_id):
++        _text(value)
++    if intent not in ('queue', 'steer', 'redirect'):
++        raise AuthorityRefusal('invalid_params')
++    stored_payload = _sqlite_payload_json(payload)
++    retired = retry_terminal_admission(holder, epoch=epoch, principal_id=principal_id, session_id=session_id,
++        request_id=request_id, payload=payload, intent=intent)
++    if retired is not None:
++        return retired, False
++    digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(stored_payload)), 'intent': intent})
++    def write(conn):
++        _epoch(conn, epoch)
++        _session(conn, session_id)
++        old = conn.execute('''SELECT * FROM session_admissions
++            WHERE principal_id=? AND target_session_id=? AND request_id=?''', (principal_id, session_id, request_id)).fetchone()
++        if old is not None:
++            if old['payload_digest'] != digest:
++                raise AuthorityRefusal('admission_conflict', **ADMITTED_REQUEST_CONFLICT)
++            if replaces is not None:
++                check_replaced_input(conn, replaces.admission_id,
++                                     replacement_binding(principal_id, session_id, request_id))
++            return _row(old), False
++        queued = conn.execute('''SELECT COUNT(*) FROM session_admissions WHERE target_session_id=?
++            AND status='queued' ''', (session_id,)).fetchone()[0]
++        # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
++        # input after Discard, so it must not grow without bound while nobody resolves it.
++        # A verified tail fold is net-zero: its replacement and retirement commit together.
++        # Reserve operator capacity before routine automation can saturate the FIFO.
++        limit = admission_limit(principal_id, ADMISSION_QUEUE_MAX)
++        if queued >= limit and fold is None:
++            logger.warning(
++                'Admission refused (queue_full) for session %s: %d/%d queued (principal=%s)',
++                session_id, queued, limit, principal_id,
++            )
++            raise AuthorityRefusal('queue_full')
++        raise_gate(gate)
++        authorize_admission(holder, conn, epoch=epoch, principal_id=principal_id, session_id=session_id,
++                            request_id=request_id, replaces=replaces, supersedes=supersedes,
++                            api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold)
++        admission_id = uuid.uuid4().hex
++        conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
++            target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
++            VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
++            (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
++        return _row(_admission(conn, admission_id)), True
++    return holder._execute_write(write)
++
++
++def get_session_admission(holder, *, admission_id: str) -> dict | None:
++    with holder._read_ctx() as conn:
++        row = conn.execute('SELECT * FROM session_admissions WHERE admission_id=?', (admission_id,)).fetchone()
++        return _row(row if row is not None else terminal_admission(conn, admission_id))
++
++
++def find_session_admission(holder, *, principal_id: str, session_id: str, request_id: str) -> dict | None:
++    """The admission at its exact durable identity: the UNIQUE (principal, target, request) key."""
++    with holder._read_ctx() as conn:
++        return _row(conn.execute('SELECT * FROM session_admissions WHERE principal_id=? AND target_session_id=? '
++                                 'AND request_id=?', (principal_id, session_id, request_id)).fetchone())
++
++
++def list_session_admissions(holder, *, session_id: str, pending_only: bool = True) -> list[dict]:
++    with holder._read_ctx() as conn:
++        # Pending is an explicit index-range IN, not ``!='terminal'``: a negated status cannot
++        # bound the (target, status, seq) index, so every probe scanned the session's history.
++        sql = ("SELECT * FROM session_admissions WHERE target_session_id=? "
++               + ("AND status IN ('queued','started','unknown') " if pending_only else "") + "ORDER BY seq")
++        return [_row(row) for row in conn.execute(sql, (session_id,))]
++
++
++_ADMISSION_STATUSES = ('queued', 'started', 'unknown', 'terminal')  # the table's status CHECK
++
++
++def latest_session_admission(holder, *, session_id: str, payload_marker: str) -> dict | None:
++    """The newest admission whose decoded payload holds the top-level key ``payload_marker``, stopping at the first
++    match: a restored lane needs only its latest envelope, not the session's whole history. One newest-first stream
++    per status, merged by ``seq``, so each walks the (target, status, seq) index with no sort."""
++    sql = "SELECT * FROM session_admissions WHERE target_session_id=? AND status=? ORDER BY seq DESC"
++    with holder._read_ctx() as conn:
++        cursors = [conn.execute(sql, (session_id, status)) for status in _ADMISSION_STATUSES]
++        try:
++            rows = heapq.merge(*cursors, key=lambda row: row['seq'], reverse=True)
++            return next((row for row in map(_row, rows)
++                         if isinstance(row['payload'], dict) and payload_marker in row['payload']), None)
++        finally:
++            for cursor in cursors:  # before the connection goes back to the pool
++                cursor.close()
++
++
++_ANY_HEAD = object()
++
++
++def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD) -> dict[str, Any] | Literal[False] | None:
++    """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
++    refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
++    the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
++    validate the row that is now first. The claimed row carries ``queued_owner_epoch``, the ``owner_epoch`` it held
++    while queued."""
++    def write(conn):
++        _epoch(conn, epoch)
++        raise_gate(gate)
++        session = _session(conn, session_id)
++        blocked = conn.execute("SELECT status FROM session_admissions WHERE target_session_id=? AND status IN ('started','unknown')", (session_id,)).fetchall()
++        if any(row[0] == 'unknown' for row in blocked):
++            raise AuthorityRefusal('unknown_execution')
++        from ..workers._runtime_workers import worker_states
++        workers = worker_states(conn, session_id)
++        if 'unknown' in workers:
++            raise AuthorityRefusal('unknown_execution')
++        if blocked or workers:
++            return None
++        candidates = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq", (session_id,)).fetchall()
++        row = choose_head(candidates, session['runtime_generation'])
+         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
+             return False
+         if row is None:
+             return None
+diff --git a/gateway/session_automation.py b/gateway/session_automation.py
+--- a/gateway/session_automation.py
++++ b/gateway/session_automation.py
+@@ -957,42 +957,112 @@
+     key = runner._session_key_for_source(source)
+     return json.dumps([producer, key, request_id or uuid.uuid4().hex], separators=(',', ':'))
+ 
+ 
+-async def admit_route_wake(runner, adapter, source, text, producer, metadata=None, *, request_id=None, replay=None,
+-                           heartbeat_session_id=None):
+-    """Commit a producer wake (Kanban push wake, /loop tick) for ``source``'s route into the
+-    authority FIFO, like heartbeats and process completions, instead of a classic turn that
+-    interrupts or races the admitted one. ``False`` when no authority serves the scope or the
+-    route holds no committed human turn to borrow provenance from: the caller keeps the adapter
+-    path (nothing is queued there either). Raises ``AuthorityRefusal`` on a refusal. A producer
+-    that names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and
+-    reads created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``."""
+-    from gateway.session_authorities import active_authority
+-    from gateway.session_local_recovery import restore_completion_route
+-    from gateway.session_detached import detached_live, detached_route_of, route_entry
+-    authority = active_authority(runner)
+-    key = runner._session_key_for_source(source)
+-    restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
+-    entry = route_entry(authority, key) if authority is not None else None
+-    if authority is None or entry is None:
+-        return False
+-    identity = route_wake_identity(runner, source, producer, request_id)
+-    if source.platform == Platform.LOCAL or detached_route_of(source):
+-        # A local route (or a conversation its chat moved past, answered by its app viewers) has no
+-        # messaging provenance to borrow: its wake rides local_automation_v1 on the live session's own
+-        # source object (``snapshot_local_automation`` checks identity).
+-        found = detached_live(authority, key)
+-        live = found[1] if found is not None else authority.sessions.get(source.chat_id)
+-        if live is None or live.route != key:
+-            return False
+-        event = MessageEvent(text=text, message_type=MessageType.TEXT, source=live.source, internal=True,
+-                             message_id=identity, metadata={'gateway_session_key': key,
+-                                                            'gateway_session_id': entry.session_id,
+-                                                            **(metadata or {})})
+-        event._heartbeat_session_id = heartbeat_session_id
+-        restore_origin(event, {'identity': identity})
+-        await authority.admit_automation(adapter, event, identity, replay=replay)
++async def _pushbutton_local_route_wake(authority, adapter, event, entry, identity, producer):
++    """Fold adjacent anonymous local Kanban results; coalesce exact queued goal wakes.
++
++    Reuse the existing transactional fold guard. A stale read never retires a
++    claimed wake, crosses a later admission or drops an independently queued
++    instruction. No explicit producer request IDs use this optimization.
++    """
++    import asyncio
++    from gateway.session_authority import admission_row
++    from persistence.authority.pushbutton_queue_policy import (
++        descriptor, equivalent_continuation, kanban_batch,
++    )
++
++    def waiting():
++        rows = authority_persistence(authority).admissions.list(
++            session_id=_route_owner(authority, entry))
++        candidates = [admission_row(r) for r in rows if r.status == 'queued']
++        if not candidates:
++            return None
++        if producer == 'goal-continuation':
++            # Search only this route's queued wakes. An exact equivalent pending
++            # wake is sufficient; do not merge distinct goal text or user input.
++            for row in candidates:
++                d = descriptor(row)
++                if (row['principal_id'] == 'automation:' + entry.session_key
++                        and d.get('route') == entry.session_key
++                        and d.get('target') == entry.session_id
++                        and equivalent_continuation(row, event.text, event.metadata)):
++                    return row
++            return None
++        tail = candidates[-1]
++        d = descriptor(tail)
++        if (tail['principal_id'] != 'automation:' + entry.session_key
++                or d.get('route') != entry.session_key
++                or d.get('target') != entry.session_id):
++            return None
++        return tail
++
++    # Serialize anonymous route wakes relative to each other. The ledger's
++    # existing fold transaction is still the authority for concurrent ingress.
++    async with _heartbeat_lock(authority.runner):
++        for _ in range(2):
++            previous = await asyncio.to_thread(waiting)
++            if previous is None:
++                break
++            if producer == 'goal-continuation':
++                logger.debug("Equivalent goal continuation already queued: %s", previous['admission_id'])
++                return
++            batch = kanban_batch(previous, event.text, identity, event.metadata)
++            if batch is None:
++                break
++            unfolded = event.text, dict(event.metadata)
++            event.text, ids = batch
++            event.metadata['automation_identities'] = ids
++            if 'display_text' in event.metadata:
++                event.metadata['display_text'] = f"[Kanban] {len(ids)} results (consolidated)"
++            try:
++                await authority.admit_automation(adapter, event, identity,
++                                                replaces=previous['admission_id'], fold=())
++                return
++            except AuthorityRefusal as exc:
++                event.text, event.metadata = unfolded
++                if exc.reason != 'stale_generation':
++                    raise
++        await authority.admit_automation(adapter, event, identity)
++
++
++async def admit_route_wake(runner, adapter, source, text, producer, metadata=None, *, request_id=None, replay=None,
++                           heartbeat_session_id=None):
++    """Commit a producer wake (Kanban push wake, /loop tick) for ``source``'s route into the
++    authority FIFO, like heartbeats and process completions, instead of a classic turn that
++    interrupts or races the admitted one. ``False`` when no authority serves the scope or the
++    route holds no committed human turn to borrow provenance from: the caller keeps the adapter
++    path (nothing is queued there either). Raises ``AuthorityRefusal`` on a refusal. A producer
++    that names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and
++    reads created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``."""
++    from gateway.session_authorities import active_authority
++    from gateway.session_local_recovery import restore_completion_route
++    from gateway.session_detached import detached_live, detached_route_of, route_entry
++    authority = active_authority(runner)
++    key = runner._session_key_for_source(source)
++    restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
++    entry = route_entry(authority, key) if authority is not None else None
++    if authority is None or entry is None:
++        return False
++    identity = route_wake_identity(runner, source, producer, request_id)
++    if source.platform == Platform.LOCAL or detached_route_of(source):
++        # A local route (or a conversation its chat moved past, answered by its app viewers) has no
++        # messaging provenance to borrow: its wake rides local_automation_v1 on the live session's own
++        # source object (``snapshot_local_automation`` checks identity).
++        found = detached_live(authority, key)
++        live = found[1] if found is not None else authority.sessions.get(source.chat_id)
++        if live is None or live.route != key:
++            return False
++        event = MessageEvent(text=text, message_type=MessageType.TEXT, source=live.source, internal=True,
++                             message_id=identity, metadata={'gateway_session_key': key,
++                                                            'gateway_session_id': entry.session_id,
++                                                            **(metadata or {})})
++        event._heartbeat_session_id = heartbeat_session_id
++        restore_origin(event, {'identity': identity})
++        if request_id is None and replay is None and producer in ('kanban-wake', 'goal-continuation'):
++            await _pushbutton_local_route_wake(authority, adapter, event, entry, identity, producer)
++        else:
++            await authority.admit_automation(adapter, event, identity, replay=replay)
+         return True
+     from gateway.session_envelope import restore_native
+     envelope = committed_route_envelope(authority, entry)
+     if envelope is None:
+diff --git a/persistence/authority/pushbutton_queue_policy.py b/persistence/authority/pushbutton_queue_policy.py
+new file mode 100644
+--- /dev/null
++++ b/persistence/authority/pushbutton_queue_policy.py
+@@ -0,0 +1,114 @@
++"""Pushbutton scheduling policy for the trusted admission ledger.
++
++No client-provided text or priority flag determines the classification.
++The queue remains ordered across nonroutine barriers. One in five execution
++generations is reserved for the FIFO head to prevent indefinite overtaking.
++"""
++import json
++
++OPERATOR_RESERVE = 8
++FAIR_INTERVAL = 5
++MAX_KANBAN_BATCH = 16
++MAX_KANBAN_CHARS = 65536
++_ROUTINE = frozenset({"kanban-wake", "goal-continuation"})
++
++
++def _payload(row):
++    try:
++        return row["payload"]
++    except (KeyError, IndexError):
++        return json.loads(row["payload_json"])
++
++
++def descriptor(row):
++    p = _payload(row)
++    return p.get("local_automation_v1") or (p.get("native_text_v1") or {}).get("automation") or {}
++
++
++def producer(row):
++    """Recognize an authority-minted automation identity, not prompt text."""
++    if not row["principal_id"].startswith("automation:"):
++        return None
++    d = descriptor(row)
++    if d.get("identity") != row["request_id"]:
++        return None
++    try:
++        parts = json.loads(row["request_id"])
++    except (TypeError, ValueError):
++        return None
++    if not isinstance(parts, list) or len(parts) != 3:
++        return None
++    return parts[0] if isinstance(parts[0], str) else None
++
++
++def routine(row):
++    return producer(row) in _ROUTINE and descriptor(row).get("notification_category", "result") == "result"
++
++
++def operator(row):
++    p = _payload(row)
++    return (
++        row["principal_id"].startswith(("uid:", "sid:", "messaging:"))
++        and not descriptor(row)
++        and "kanban_card_v1" not in p
++    )
++
++
++def choose_head(rows, generation):
++    """Select one queued row; preserve FIFO within classes and across barriers.
++
++    All callers must pass the same persisted generation and chronological rows.
++    The claim transaction reselects under its write fence; a changed selection
++    cannot inherit the preflight authorization of a different row.
++    """
++    queued = [r for r in rows if r["status"] == "queued"]
++    if not queued:
++        return None
++    first = queued[0]
++    if not routine(first) or (generation + 1) % FAIR_INTERVAL == 0:
++        return first
++    for row in queued[1:]:
++        if operator(row):
++            return row
++        if not routine(row):
++            break
++    return first
++
++
++def admission_limit(principal, total_cap):
++    if principal.startswith("automation:"):
++        return max(1, total_cap - min(OPERATOR_RESERVE, max(0, total_cap - 1)))
++    return total_cap
++
++
++def kanban_batch(previous, event_text, identity, metadata):
++    """Return full-text batch and identities, or None when not safe to fold.
++
++    Only adjacent result notices of the same route, target and presentation
++    class are eligible (the caller checks route/target and the ledger fences
++    the tail). Distinct findings are retained verbatim. Oversize events are
++    admitted separately rather than truncated.
++    """
++    if producer(previous) != "kanban-wake":
++        return None
++    d = descriptor(previous)
++    if (d.get("notification_category", "result") != "result"
++            or metadata.get("notification_category", "result") != "result"
++            or d.get("display_kind") != metadata.get("display_kind")
++            or d.get("plugin_card") or metadata.get("plugin_card")):
++        return None
++    ids = list(d.get("identities") or [previous["request_id"]])
++    if identity in ids or len(ids) >= MAX_KANBAN_BATCH:
++        return None
++    # Preserve each notice without asking the model to summarize it in transit.
++    text = _payload(previous)["text"] + "\n\n" + event_text
++    if len(text) > MAX_KANBAN_CHARS:
++        return None
++    return text, sorted(set(ids + [identity]))
++
++
++def equivalent_continuation(row, text, metadata):
++    return (producer(row) == "goal-continuation"
++            and routine(row)
++            and metadata.get("notification_category", "result") == "result"
++            and _payload(row).get("text") == text)
+diff --git a/tests/gateway/test_pushbutton_queue_policy.py b/tests/gateway/test_pushbutton_queue_policy.py
+new file mode 100644
+--- /dev/null
++++ b/tests/gateway/test_pushbutton_queue_policy.py
+@@ -0,0 +1,74 @@
++"""Regression coverage for the Pushbutton scheduler against the real ledger."""
++import json
++
++import pytest
++
++from persistence.authority.admissions import QueuedFold
++from persistence.authority.pushbutton_queue_policy import choose_head, kanban_batch
++from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
++from persistence.core.errors import AuthorityRefusal
++from tests.gateway.test_session_authority_cancel_settlement import _authority
++
++
++def automatic(n, kind="kanban-wake"):
++    identity = json.dumps([kind, "route", str(n)], separators=(",", ":"))
++    return identity, {"text": f"notice {n}", "local_automation_v1": {
++        "identity": identity, "owner": "s", "route": "route", "target": "s",
++    }}
++
++
++def admit(store, authority, principal, identity, payload, **kw):
++    return store.admissions.admit(epoch=authority.epoch, principal_id=principal,
++                                 session_id="s", request_id=identity, payload=payload, **kw)[0]
++
++
++def test_operator_reserve_and_fenced_priority(tmp_path, monkeypatch):
++    db, authority = _authority(tmp_path, monkeypatch)
++    with db:
++        for n in range(ADMISSION_QUEUE_MAX - 8):
++            identity, payload = automatic(n)
++            admit(db, authority, "automation:route", identity, payload)
++        with pytest.raises(AuthorityRefusal) as refused:
++            identity, payload = automatic(1000)
++            admit(db, authority, "automation:route", identity, payload)
++        assert refused.value.reason == "queue_full"
++        user = admit(db, authority, "uid:1000", "operator", {"text": "new direction"})
++        chronological = db.admissions.list(session_id="s")[0]
++        assert db.admissions.claim(epoch=authority.epoch, session_id="s", head=chronological.admission_id) is False
++        claim = db.admissions.claim(epoch=authority.epoch, session_id="s", head=user.admission_id)
++        assert claim.admission_id == user.admission_id
++        assert len(db.admissions.list(session_id="s")) == ADMISSION_QUEUE_MAX - 7
++
++
++def test_fold_is_net_zero_and_preserves_all_events(tmp_path, monkeypatch):
++    from dataclasses import asdict
++    db, authority = _authority(tmp_path, monkeypatch)
++    with db:
++        for n in range(ADMISSION_QUEUE_MAX - 8):
++            identity, payload = automatic(n)
++            last = admit(db, authority, "automation:route", identity, payload)
++        identity, payload = automatic(1000)
++        text, ids = kanban_batch(asdict(last), payload["text"], identity, {})
++        payload["text"] = text
++        payload["local_automation_v1"]["identities"] = ids
++        merged = admit(db, authority, "automation:route", identity, payload,
++                       fold=QueuedFold(last.admission_id, frozenset()))
++        assert len(db.admissions.list(session_id="s")) == ADMISSION_QUEUE_MAX - 8
++        assert merged.payload["text"] == f"notice {ADMISSION_QUEUE_MAX - 9}\n\nnotice 1000"
++        assert set(merged.payload["local_automation_v1"]["identities"]) == {last.request_id, identity}
++        assert db.admissions.get(admission_id=last.admission_id).status == "terminal"
++
++
++def test_fair_turn_and_critical_barrier():
++    def row(seq, principal, identity, payload):
++        return dict(seq=seq, principal_id=principal, request_id=identity,
++                    payload=payload, status="queued")
++    ident, payload = automatic(1)
++    a = row(1, "automation:route", ident, payload)
++    u = row(2, "uid:1000", "user", {"text": "instruction"})
++    assert choose_head([a, u], 0) is u
++    assert choose_head([a, u], 4) is a
++    ident, payload = automatic(2)
++    payload["local_automation_v1"]["notification_category"] = "diagnostic"
++    critical = row(2, "automation:route", ident, payload)
++    assert choose_head([a, critical, u], 0) is a
