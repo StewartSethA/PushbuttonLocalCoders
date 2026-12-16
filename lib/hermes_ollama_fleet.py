@@ -699,6 +699,68 @@ def fleet_env(home, owner, source, coder_url=None):
     return env
 
 
+def refresh_managed_kanban_notifications(hermes, home, owner, source, env):
+    """Migrate local director wakes using native subscription commands only.
+
+    Existing notifications retain their event cursors and routing identity.
+    An explicit auto-subscribe opt-in preserves the user's wake preferences.
+    Never delete admissions, stop the gateway, or modify the board directly.
+    """
+    _, saved, _ = read_fleet_config(home, owner, source)
+    kanban = saved.get("kanban", {})
+    if not isinstance(kanban, dict):
+        raise RuntimeError("Invalid saved Kanban config; expected a mapping.")
+    enabled = kanban.get("auto_subscribe_on_create", False)
+    if type(enabled) is not bool:
+        raise RuntimeError("Invalid Kanban auto_subscribe_on_create; expected a boolean.")
+    if enabled:
+        return True
+    if "auto_subscribe_on_create" not in kanban:
+        write_fleet_config(home, {"kanban": {"auto_subscribe_on_create": False}}, owner, source)
+
+    def command(*args):
+        return subprocess.run([hermes, "kanban", *args], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, check=True, timeout=30).stdout
+
+    def subscriptions():
+        rows = json.loads(command("notify-list", "--json"))
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError("Unexpected native subscription list.")
+        return rows
+
+    def target(row):
+        return (row.get("platform") == "local"
+                and isinstance(row.get("chat_id"), str)
+                and row["chat_id"].startswith("local-")
+                and row.get("notifier_profile") == "default"
+                and row.get("chat_type") == "dm"
+                and not row.get("thread_id")
+                and row.get("delivery_mode") in ("notify+wake", "wake"))
+
+    converted = 0
+    try:
+        for row in subscriptions():
+            if not target(row):
+                continue
+            args = ["notify-subscribe", row["task_id"], "--platform", "local",
+                    "--chat-id", row["chat_id"], "--notifier-profile", "default",
+                    "--delivery-mode", "notify"]
+            for key in ("user_id", "user_id_alt"):
+                if row.get(key):
+                    args.extend(("--" + key.replace("_", "-"), str(row[key])))
+            command(*args)
+            converted += 1
+        remaining = sum(target(row) for row in subscriptions())
+        print(f"Kanban director notifications: {converted} converted, {remaining} wakes remaining.",
+              flush=True)
+        return remaining == 0
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        # Older Hermes or a concurrent board change must not prevent attachment.
+        print(f"Kanban notification migration incomplete ({converted} converted): {exc}",
+              file=sys.stderr, flush=True)
+        return False
+
+
 def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
     """Use the existing fleet root as the director and the native shared board."""
     def command(*args):
@@ -747,6 +809,7 @@ def setup_kanban_team(hermes, home, config, env, owner, source, coding_slots):
             soul.write_text(description + "\nUse durable Kanban tasks and preserve evidence on disk.\n")
     command("tools", "enable", "kanban")
     command("kanban", "init")
+    refresh_managed_kanban_notifications(hermes, home, owner, source, env)
     # Keep existing persona intact. Make the durable-task contract explicit.
     instruction = home / "SOUL.md"
     marker = "<!-- pushbutton-persistent-research -->"
@@ -1220,6 +1283,7 @@ def launch_persistent(args, argv):
     refresh_managed_goal_budget(home, owner, source)
     refresh_managed_operator_defaults(home, owner, source)
     env = fleet_env(home, owner, source, data["coder_url"])
+    refresh_managed_kanban_notifications(data["hermes"], home, owner, source, env)
     launch = [data["hermes"]] + (["--tui"] if args.tui else [])
     if args.resume:
         launch += ["--resume", args.resume]
