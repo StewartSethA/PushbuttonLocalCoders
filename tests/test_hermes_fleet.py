@@ -222,12 +222,15 @@ class FleetTest(unittest.TestCase):
                  patch.object(fleet.shutil, "which", return_value="systemctl"), \
                  patch.object(fleet.subprocess, "run", return_value=SimpleNamespace(
                      returncode=0, stdout="ActiveState=active\nMainPID=123\n", stderr="")) as call, \
+                 patch.object(fleet, "refresh_managed_kanban_notifications") as migration, \
                  patch.object(fleet, "attach_persistent_frontend", return_value=0) as frontend:
                 self.assertEqual(fleet.launch_persistent(args, ["--persistent", "--attach"]), 0)
                 self.assertEqual(unit.read_text(), "existing service settings")
                 self.assertTrue(all(c.args[0][2] in ("show", "show-environment")
                                     for c in call.call_args_list))
                 self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui"])
+                migration.assert_called_once()
+                self.assertEqual(migration.call_args.args[:2], ("hermes", home))
                 config = json.loads((home / "config.yaml").read_text())
                 self.assertEqual(config["goals"], {"max_turns": 1000000, "other": True})
                 self.assertEqual(config["kanban"]["max_spawn"], 4)
@@ -246,6 +249,7 @@ class FleetTest(unittest.TestCase):
                 self.assertTrue(all(c.args[0][2] in ("show", "show-environment")
                                     for c in call.call_args_list))
                 self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui", "--resume", "latest"])
+                self.assertEqual(migration.call_count, 2)
 
     def test_explicit_model_switch_restarts_same_fleet_and_resumes(self):
         from types import SimpleNamespace
@@ -304,7 +308,8 @@ class FleetTest(unittest.TestCase):
                 with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)}), \
                      patch.object(fleet, "ensure_user_systemd"), \
                      patch.object(fleet.subprocess, "run", side_effect=run), \
-                     patch.object(fleet, "attach_persistent_frontend", return_value=0) as frontend:
+                     patch.object(fleet, "refresh_managed_kanban_notifications") as migration, \
+                 patch.object(fleet, "attach_persistent_frontend", return_value=0) as frontend:
                     self.assertEqual(fleet.launch_persistent(args, argv), 0)
                 self.assertEqual((home / "session-evidence").read_text(), "preserve")
                 self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui", "--resume", "latest"])
@@ -513,7 +518,7 @@ class FleetTest(unittest.TestCase):
             def fake_run(argv, **kwargs):
                 if argv[1:3] == ["profile", "create"]:
                     (home / "profiles" / argv[3]).mkdir(parents=True)
-                return SimpleNamespace(returncode=0)
+                return SimpleNamespace(returncode=0, stdout="[]")
             config = {"model": {"default": "tiny", "base_url": "http://127.0.0.1:19288/v1"},
                       "delegation": {"base_url": "http://127.0.0.1:19288/worker/v1"},
                       "approvals": {"mode": "smart"}}
@@ -536,6 +541,55 @@ class FleetTest(unittest.TestCase):
                 self.assertEqual(json.loads((home / "config.yaml").read_text())["kanban"]["max_spawn"], 0)
                 self.assertFalse(json.loads((worker / "config.yaml").read_text())["kanban"]["dispatch_in_gateway"])
                 self.assertEqual(sum(c.args[0][1:3] == ["profile", "create"] for c in run.call_args_list), len(fleet.FLEET_ROLES))
+                self.assertEqual(sum(c.args[0][1:3] == ["kanban", "notify-list"] for c in run.call_args_list), 4)
+
+    def test_kanban_notification_migration_is_scoped_and_idempotent(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fleet.write_fleet_config(home, {"kanban": {"max_spawn": 4}})
+            env = fleet.fleet_env(home, home, home)
+            row = {"task_id": "t_local", "platform": "local", "chat_id": "local-session",
+                   "chat_type": "dm", "thread_id": "", "notifier_profile": "default",
+                   "user_id": "uid:1002", "delivery_mode": "notify+wake", "last_event_id": 42}
+            rows = [row, dict(row, task_id="t_wake", delivery_mode="wake"),
+                    dict(row, task_id="t_passive", delivery_mode="notify"),
+                    dict(row, task_id="t_external", platform="telegram"),
+                    dict(row, task_id="t_other", notifier_profile="custom"),
+                    dict(row, task_id="t_thread", thread_id="thread")]
+            def fake_run(argv, **kwargs):
+                self.assertEqual(kwargs["env"]["HERMES_KANBAN_HOME"], str(home))
+                if argv[2] == "notify-list":
+                    return SimpleNamespace(stdout=json.dumps(rows))
+                self.assertEqual(argv[2], "notify-subscribe")
+                self.assertIn(argv[3], ("t_local", "t_wake"))
+                self.assertEqual(argv[argv.index("--delivery-mode") + 1], "notify")
+                self.assertEqual(argv[argv.index("--user-id") + 1], "uid:1002")
+                next(r for r in rows if r["task_id"] == argv[3])["delivery_mode"] = "notify"
+                return SimpleNamespace(stdout="")
+            with patch.object(fleet.subprocess, "run", side_effect=fake_run) as run:
+                self.assertTrue(fleet.refresh_managed_kanban_notifications("hermes", home, home, home, env))
+                self.assertEqual(run.call_count, 4)
+                self.assertTrue(fleet.refresh_managed_kanban_notifications("hermes", home, home, home, env))
+                self.assertEqual(run.call_count, 6)
+            self.assertEqual([r["delivery_mode"] for r in rows],
+                             ["notify", "notify", "notify", "notify+wake", "notify+wake", "notify+wake"])
+            self.assertTrue(all(r["last_event_id"] == 42 for r in rows))
+            self.assertEqual(json.loads((home / "config.yaml").read_text())["kanban"],
+                             {"max_spawn": 4, "auto_subscribe_on_create": False})
+            fleet.write_fleet_config(home, {"kanban": {"auto_subscribe_on_create": True}})
+            with patch.object(fleet.subprocess, "run") as run:
+                self.assertTrue(fleet.refresh_managed_kanban_notifications("hermes", home, home, home, env))
+                run.assert_not_called()
+
+    def test_kanban_notification_migration_failure_leaves_fleet_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fleet.write_fleet_config(home, {"kanban": {"auto_subscribe_on_create": False}})
+            with patch.object(fleet.subprocess, "run",
+                              side_effect=subprocess.TimeoutExpired("hermes", 30)):
+                self.assertFalse(fleet.refresh_managed_kanban_notifications("hermes", home, home, home,
+                                                                           fleet.fleet_env(home, home, home)))
 
     def test_qwen4_alias_and_explicit_tags(self):
         self.assertEqual(fleet.resolve_fleet_model("qwen4"), "fabricaai/qwen4-unsloth:ud-iq3_s-q8")
