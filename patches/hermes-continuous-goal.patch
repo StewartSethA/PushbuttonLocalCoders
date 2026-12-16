@@ -1,0 +1,123 @@
+diff --git a/hermes_cli/goals/manager.py b/hermes_cli/goals/manager.py
+--- a/hermes_cli/goals/manager.py
++++ b/hermes_cli/goals/manager.py
+@@ -1809,6 +1809,18 @@
+             state.goal, last_response, subgoals=state.subgoals or None, background_processes=background_processes,
+             contract=state.contract if state.has_contract() else None, active_delegations=active_delegations,
+         )
++        # Pushbutton: a persisted, explicit per-goal operator opt-in. Do not
++        # let an LLM WAIT verdict park a continuous orchestration session.
++        # Explicit /goal wait and pause, completion, failure and budget
++        # guards are deliberately unaffected.
++        if verdict == "wait" and (
++            "Continuous orchestration: do not automatically park this goal." in state.subgoals
++        ):
++            logger.info("goal %s: suppressed automatic WAIT: %s", self.session_id, reason)
++            verdict, wait_directive = "continue", None
++            reason = ("Continuous orchestration: automatic WAIT suppressed; "
++                      "pursue independent actionable work without bypassing verification. "
++                      + reason)
+         state.last_verdict = verdict
+         state.last_reason = reason
+         # Parse failures reset on any usable reply INCLUDING transport errors, so a flaky network
+diff --git a/tests/hermes_cli/test_pushbutton_continuous_goal.py b/tests/hermes_cli/test_pushbutton_continuous_goal.py
+new file mode 100644
+--- /dev/null
++++ b/tests/hermes_cli/test_pushbutton_continuous_goal.py
+@@ -0,0 +1,96 @@
++"""Real GoalManager regressions for opt-in continuous orchestration."""
++from unittest.mock import patch
++
++import pytest
++
++from hermes_cli.goals import manager as goals
++from tests.hermes_cli.test_goals import hermes_home  # noqa: F401
++
++MODE = "Continuous orchestration: do not automatically park this goal."
++
++
++@pytest.mark.parametrize("directive", [
++    {"session_id": "proc_sampler"},
++    {"pid": 4242},
++    {"seconds": 1800},
++])
++def test_continuous_rejects_repeated_automatic_waits(hermes_home, directive):
++    mgr = goals.GoalManager(session_id="continuous", default_max_turns=10)
++    mgr.set("Keep independent experimental lanes progressing")
++    mgr.add_subgoal(MODE)
++    # The mode is stored with the goal, not in the current transcript.
++    mgr = goals.GoalManager(session_id="continuous", default_max_turns=10)
++    assert MODE in mgr.state.subgoals
++    with patch.object(goals, "judge_goal", return_value=(
++        "wait", "sampler is still running", False, directive, False
++    )), patch.object(mgr, "_apply_wait_directive") as park:
++        for _ in range(3):
++            decision = mgr.evaluate_after_turn("One lane is waiting")
++            assert decision["verdict"] == "continue"
++            assert decision["should_continue"] is True
++            assert mgr.state.last_verdict == "continue"
++            assert not mgr.is_waiting()
++        park.assert_not_called()
++
++
++def test_finite_goal_still_parks(hermes_home):
++    mgr = goals.GoalManager(session_id="finite", default_max_turns=10)
++    mgr.set("Finish one experiment")
++    with patch.object(goals, "judge_goal", return_value=(
++        "wait", "experiment running", False, {"seconds": 60}, False
++    )):
++        decision = mgr.evaluate_after_turn("Await result")
++    assert not decision["should_continue"]
++    assert mgr.is_waiting()
++
++
++def test_explicit_wait_and_pause_preserved(hermes_home):
++    mgr = goals.GoalManager(session_id="manual", default_max_turns=10)
++    mgr.set("Continuous research")
++    mgr.add_subgoal(MODE)
++    mgr.wait_for_seconds(60, "operator wait")
++    with patch.object(goals, "judge_goal") as judge:
++        assert not mgr.evaluate_after_turn("still waiting")["should_continue"]
++        judge.assert_not_called()
++    assert mgr.stop_waiting()
++    mgr.pause()
++    with patch.object(goals, "judge_goal") as judge:
++        assert not mgr.evaluate_after_turn("operator paused")["should_continue"]
++        judge.assert_not_called()
++
++
++@pytest.mark.parametrize("verdict", ["blocked", "needs_user", "done"])
++def test_other_verdicts_preserved(hermes_home, verdict):
++    mgr = goals.GoalManager(session_id="other", default_max_turns=10)
++    mgr.set("Continuous research")
++    mgr.add_subgoal(MODE)
++    with patch.object(goals, "judge_goal", return_value=(
++        verdict, "test reason", False, None, False
++    )):
++        decision = mgr.evaluate_after_turn("test")
++    assert not decision["should_continue"]
++    assert mgr.state.status == ("done" if verdict == "done" else "paused")
++
++
++def test_budget_preserved(hermes_home):
++    mgr = goals.GoalManager(session_id="budget", default_max_turns=1)
++    mgr.set("Continuous research", max_turns=1)
++    mgr.add_subgoal(MODE)
++    with patch.object(goals, "judge_goal", return_value=(
++        "wait", "sampler running", False, {"seconds": 60}, False
++    )):
++        decision = mgr.evaluate_after_turn("test")
++    assert not decision["should_continue"]
++    assert mgr.state.status == "paused"
++
++
++def test_removing_mode_restores_wait(hermes_home):
++    mgr = goals.GoalManager(session_id="remove", default_max_turns=10)
++    mgr.set("Continuous research")
++    mgr.add_subgoal(MODE)
++    mgr.remove_subgoal(1)
++    with patch.object(goals, "judge_goal", return_value=(
++        "wait", "waiting for experiment", False, {"seconds": 60}, False
++    )):
++        assert not mgr.evaluate_after_turn("test")["should_continue"]
++    assert mgr.is_waiting()
