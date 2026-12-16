@@ -694,6 +694,37 @@ class FleetTest(unittest.TestCase):
             self.assertEqual(fleet.thread_budget(12), 8)
             self.assertEqual(fleet.thread_budget(16), 6)
 
+    def test_qwen38_auto_prefers_native_context_on_a100(self):
+        model = fleet.QWEN38_NATIVE_MODEL
+        with patch.object(fleet, "gpu_memory_inventory",
+                          return_value={"a": (81920, 81000), "b": (81920, 81000)}):
+            self.assertEqual(fleet.gpu_memory_preflight(["a", "b"], model, model, "auto"), 262144)
+            self.assertEqual(fleet.gpu_memory_preflight(["a"], model, model, "auto"), 262144)
+
+    def test_qwen38_approval_context_independent(self):
+        model = fleet.QWEN38_NATIVE_MODEL
+        with patch.object(fleet, "gpu_memory_inventory",
+                          return_value={"a": (81920, 81000), "b": (32768, 30000)}):
+            self.assertEqual(fleet.gpu_memory_preflight(["a", "b"], model, model, "auto"), 262144)
+            with self.assertRaisesRegex(RuntimeError, "Insufficient"):
+                fleet.gpu_memory_preflight(["a", "b"], model, model, 262144,
+                                            approval_context=262144, approval_slots=2)
+
+    def test_qwen38_auto_accounts_for_shared_approval_slot(self):
+        model = fleet.QWEN38_NATIVE_MODEL
+        with patch.object(fleet, "gpu_memory_inventory",
+                          return_value={"a": (81920, 48000)}):
+            self.assertEqual(fleet.gpu_memory_preflight(["a"], model, model, "auto"), 131072)
+            with self.assertRaisesRegex(RuntimeError, "Insufficient"):
+                fleet.gpu_memory_preflight(["a"], model, model, 262144)
+            self.assertEqual(fleet.gpu_memory_preflight(["a"], model, model, 131072), 131072)
+
+    def test_qwen38_small_card_preserves_legacy_64k(self):
+        model = fleet.QWEN38_NATIVE_MODEL
+        with patch.object(fleet, "gpu_memory_inventory",
+                          return_value={"a": (32768, 32000)}):
+            self.assertEqual(fleet.gpu_memory_preflight(["a"], model, model, "auto"), 65536)
+
     def test_mtp_alias_uses_existing_digest(self):
         model = fleet.QWEN4_FLEET_DEFAULT
         tags = [{"name": model, "digest": "abc"}]

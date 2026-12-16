@@ -170,6 +170,29 @@ def estimated_qwen4_vram(context, mtp=0, slots=1):
     return 18432 + math.ceil(max(0, context * slots - 65536) / 1024) * 16 + (2048 if mtp else 0)
 
 
+QWEN38_NATIVE_MODEL = "qwen3.8:27b"
+QWEN38_NATIVE_CONTEXT = 262144
+
+
+def estimated_qwen38_vram(context, slots=1):
+    """Conservative Q8 KV estimate for the Ollama 27B tag at long context.
+
+    Allow 32 GiB for weights, runtime buffers, and headroom, plus 40 MiB
+    per 1024 tokens per slot for KV. This is an estimate, not a measured
+    guarantee; the startup residency/context probes remain mandatory.
+    Preserve the legacy 64K path on smaller cards.
+    """
+    return 32768 + math.ceil(context * slots / 1024) * 40
+
+
+def context_vram_threshold(model, context, mtp, slots):
+    if model == QWEN4_FLEET_DEFAULT:
+        return estimated_qwen4_vram(context, mtp, slots)
+    if model == QWEN38_NATIVE_MODEL and context > 65536:
+        return estimated_qwen38_vram(context, slots)
+    return None
+
+
 def auto_context(free_mib, mtp=0, slots=1):
     # Never silently try 1M: the 32GB V100 needs real measurements at that size.
     for context in (524288, 262144, 131072, 65536):
@@ -218,9 +241,12 @@ def choose_gpu_allocation(devices, count, args):
     approval_slots = requested_slots or 1
 
     def fits(gpu, model, context, mtp, slots):
-        need = minimum if minimum is not None else (
-            estimated_qwen4_vram(context, mtp, slots) if model == QWEN4_FLEET_DEFAULT else 0)
-        return memory[gpu][1] >= need
+        need = minimum if minimum is not None else context_vram_threshold(model, context, mtp, slots)
+        # Avoid choosing an almost-full reviewer merely because the legacy
+        # 64K preflight has no hard threshold for this tag.
+        if need is None and model == QWEN38_NATIVE_MODEL:
+            need = 18432
+        return memory[gpu][1] >= (need or 0)
 
     # Prefer maximum eligible count, then strongest coding GPUs. Consider
     # each approval candidate because its context/slot requirements differ.
@@ -237,7 +263,8 @@ def choose_gpu_allocation(devices, count, args):
                 return [candidate]
             continue
         for reviewer in reversed(ranked):
-            if not fits(reviewer, args.approval_model, approval_context or coding_context,
+            reviewer_context = approval_context or (65536 if args.model == QWEN38_NATIVE_MODEL else coding_context)
+            if not fits(reviewer, args.approval_model, reviewer_context,
                         0, approval_slots):
                 continue
             coders = [gpu for gpu in ranked if gpu != reviewer
@@ -255,9 +282,9 @@ def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, 
                          approval_context=None, approval_slots=1):
     """Check available, not nominal, VRAM before starting any model workers.
 
-    The default threshold is a conservative estimate for the known Qwen4
-    variant at 64K context, not a guarantee that every runtime will fit.
-    Other tags/contexts require an explicit threshold for a hard preflight.
+    Known Qwen4 and long-context Qwen3.8 configurations have conservative
+    memory estimates, not guarantees. Other tags/contexts require an
+    explicit threshold for a hard preflight.
     """
     memory = gpu_memory_inventory()
     missing = [gpu for gpu in devices if gpu not in memory]
@@ -272,20 +299,23 @@ def gpu_memory_preflight(devices, model, approval_model, context, minimum=None, 
         tag = approval_model if reviewer else model
         if minimum is not None:
             return minimum
-        if tag != QWEN4_FLEET_DEFAULT:
-            return None
-        ctx = (approval_context or candidate) if reviewer else candidate
+        ctx = (approval_context or (65536 if model == QWEN38_NATIVE_MODEL else candidate)) if reviewer else candidate
         slots = approval_slots if reviewer else (2 if shared else 1)
-        return estimated_qwen4_vram(ctx, 0 if reviewer else mtp, slots)
+        return context_vram_threshold(tag, ctx, 0 if reviewer else mtp, slots)
 
     if context == "auto":
         context = 65536
-        if model == QWEN4_FLEET_DEFAULT:
-            for candidate in (524288, 262144, 131072, 65536):
-                if all(memory[gpu][1] >= (threshold_for(i, candidate) or 0)
-                       for i, gpu in enumerate(devices)):
-                    context = candidate
-                    break
+        candidates = ((524288, 262144, 131072, 65536) if model == QWEN4_FLEET_DEFAULT else
+                      (QWEN38_NATIVE_CONTEXT, 131072, 65536) if model == QWEN38_NATIVE_MODEL else
+                      (65536,))
+        for candidate in candidates:
+            if all(memory[gpu][1] >= (threshold_for(i, candidate) or 0)
+                   for i, gpu in enumerate(devices)):
+                context = candidate
+                break
+        if model == QWEN38_NATIVE_MODEL and context < QWEN38_NATIVE_CONTEXT:
+            print(f"Native 262144-token context did not pass the automatic VRAM estimate; "
+                  f"selecting {context}. Use --context 262144 to require full context (no automatic fallback).", flush=True)
         print(f"Automatic coding context: {context} tokens (estimated fit; inference will validate).", flush=True)
     blocked = []
     for i, gpu in enumerate(devices):
@@ -349,6 +379,9 @@ def start_worker(stack, gpu, port, model, context, logdir, ollama, threads=0, mt
     if threads:
         env["LLAMA_ARG_THREADS"] = str(threads)
         env["OMP_NUM_THREADS"] = str(threads)
+    if model == QWEN38_NATIVE_MODEL and context > 65536:
+        # Match the long-context memory estimate; never inherit a larger KV type.
+        env.update(OLLAMA_FLASH_ATTENTION="1", OLLAMA_KV_CACHE_TYPE="q8_0")
     if is_qwen4(model):
         # Preserve the intended CPU/SSD input lookup only. Avoid inherited
         # expert-offload settings and select a compact KV cache by default.
@@ -1651,11 +1684,15 @@ def run(args, stack):
     # Explicit masks retain their device order and approval assignment.
     # For unmasked known-size fleets, choose GPUs by available memory, not index.
     if saved_plan is not None:
-        devices, args.context = saved_plan
+        devices, saved_context = saved_plan
         count = len(devices)
-        print("Restoring saved GPU identities and physical context.", flush=True)
-    elif visible is None and (args.model == QWEN4_FLEET_DEFAULT
-                            or args.approval_model == QWEN4_FLEET_DEFAULT
+        if args.model == QWEN38_NATIVE_MODEL and args.context == "auto":
+            print("Restoring saved GPU identities; re-evaluating automatic Qwen3.8 context.", flush=True)
+        else:
+            args.context = saved_context
+            print("Restoring saved GPU identities and physical context.", flush=True)
+    elif visible is None and (args.model in (QWEN4_FLEET_DEFAULT, QWEN38_NATIVE_MODEL)
+                            or args.approval_model in (QWEN4_FLEET_DEFAULT, QWEN38_NATIVE_MODEL)
                             or args.min_free_vram_mib is not None):
         devices = choose_gpu_allocation(devices, count, args)
         count = len(devices)
@@ -1666,6 +1703,9 @@ def run(args, stack):
         args.self_test_count = count
     shared = count == 1
     approval_context = getattr(args, "approval_context", None)
+    if not shared and approval_context is None and args.model == QWEN38_NATIVE_MODEL:
+        approval_context = 65536
+        print("Dedicated approval worker defaults to 65536 tokens; coding context is independent.", flush=True)
     requested_approval_slots = getattr(args, "approval_slots", None)
     approval_slots = requested_approval_slots or 1
     batch = getattr(args, "batch", None)
@@ -1825,10 +1865,10 @@ def fleet_argument_parser():
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
     parser.add_argument("--protect-processes", action="store_true", help="deny pkill/killall patterns; verify the installed Hermes guard without executing commands")
     parser.add_argument("--approval-deny", action="append", default=[], metavar="GLOB", help="additional Hermes approvals.deny glob; repeatable")
-    parser.add_argument("--approval-context", type=int, help="dedicated reviewer context per slot (default: coding context)")
+    parser.add_argument("--approval-context", type=int, help="dedicated reviewer context per slot (default: 64K for Qwen3.8 coding, otherwise coding context)")
     parser.add_argument("--approval-slots", type=int, choices=(1, 2), help="dedicated reviewer concurrency (default: 1)")
     parser.add_argument("--batch", type=int, choices=(256, 512, 1024, 2048), help="experimental Qwen4 prefill batch/ubatch; creates a local tuning alias")
-    parser.add_argument("--context", default="auto", help="tokens or auto (Qwen4 up to 512K; other models 64K)")
+    parser.add_argument("--context", default="auto", help="tokens or auto (Qwen4 up to 512K; Qwen3.8:27b up to native 262144; other models 64K)")
     parser.add_argument("--mtp", type=int, default=0, choices=range(0, 7), metavar="0-6",
                         help="embedded MTP draft depth for coding GPUs; 0 preserves baseline")
     parser.add_argument("--threads", type=int, help="CPU threads per runner (default: available CPUs divided by workers, capped at 8)")
