@@ -247,6 +247,86 @@ class FleetTest(unittest.TestCase):
                                     for c in call.call_args_list))
                 self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui", "--resume", "latest"])
 
+    def test_explicit_model_switch_restarts_same_fleet_and_resumes(self):
+        from types import SimpleNamespace
+        import hashlib
+        for old_model, new_model, attach, restart in (
+                ("qwen4", "qwen3.8:27b", False, True),
+                ("qwen3.8:27b", "qwen4", False, True),
+                ("qwen4", fleet.QWEN4_FLEET_DEFAULT, False, False),
+                ("qwen4", "qwen3.8:27b", True, False)):
+            with self.subTest(old=old_model, new=new_model, attach=attach), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "fleet"
+                home.mkdir(mode=0o700)
+                (home / ".pushbutton-fleet").write_text("saved")
+                (home / "session-evidence").write_text("preserve")
+                units = root / "systemd/user"
+                units.mkdir(parents=True)
+                name = "pushbutton-hermes-" + hashlib.sha256(str(home).encode()).hexdigest()[:16] + ".service"
+                unit = units / name
+                old = fleet.persistent_unit(home, [old_model, "--gpus", "6", "--persistent"], root, {})
+                unit.write_text(old)
+
+                def ready(pid):
+                    (home / ".fleet-ready").write_text(json.dumps({
+                        "pid": pid, "owner": str(home), "source": str(home),
+                        "coder_url": "http://127.0.0.1:19286/v1", "hermes": "hermes"}))
+
+                ready(123)
+                state = {"ActiveState": "active", "MainPID": "123"}
+                operations = []
+
+                def run(command, **kwargs):
+                    operation = command[2]
+                    operations.append(operation)
+                    if operation == "stop":
+                        self.assertEqual(command[3], name)
+                        self.assertEqual(unit.read_text(), old)
+                        self.assertGreaterEqual(kwargs["timeout"], 120)
+                        state.update(ActiveState="inactive", MainPID="0")
+                    elif operation == "enable":
+                        self.assertEqual(command[3:], ["--now", name])
+                        self.assertEqual(fleet.saved_service_models(unit.read_text(), home),
+                                         (fleet.resolve_fleet_model(new_model),) * 2)
+                        self.assertIn("WorkingDirectory=" + str(root), unit.read_text())
+                        state.update(ActiveState="active", MainPID="456")
+                        ready(456)
+                    return SimpleNamespace(returncode=0, stdout="\n".join(
+                        f"{k}={v}" for k, v in state.items()) + "\n", stderr="")
+
+                argv = [new_model, "--gpus", "6", "--persistent", "--tui", "--resume", "latest"]
+                if attach:
+                    argv.append("--attach")
+                model = fleet.resolve_fleet_model(new_model)
+                args = SimpleNamespace(fleet_home=home, attach=attach, resume="latest", tui=True,
+                                       explicit_model=True, model=model, approval_model=model)
+                with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)}), \
+                     patch.object(fleet, "ensure_user_systemd"), \
+                     patch.object(fleet.subprocess, "run", side_effect=run), \
+                     patch.object(fleet, "attach_persistent_frontend", return_value=0) as frontend:
+                    self.assertEqual(fleet.launch_persistent(args, argv), 0)
+                self.assertEqual((home / "session-evidence").read_text(), "preserve")
+                self.assertEqual(frontend.call_args.args[0], ["hermes", "--tui", "--resume", "latest"])
+                if restart:
+                    self.assertEqual([op for op in operations if op != "show"],
+                                     ["stop", "daemon-reload", "enable"])
+                else:
+                    self.assertEqual(unit.read_text(), old)
+                    self.assertTrue(all(op == "show" for op in operations))
+
+    def test_saved_service_models_handles_default_and_reviewer_override(self):
+        home = Path("/tmp/fleet with spaces")
+        unit = fleet.persistent_unit(home, ["--persistent", "--gpus", "6"], Path("/tmp"), {})
+        self.assertEqual(fleet.saved_service_models(unit, home), (fleet.QWEN4_FLEET_DEFAULT,) * 2)
+        unit = fleet.persistent_unit(home, ["--gpus", "6", "qwen3.8:27b", "--approval-model", "qwen4"],
+                                     Path("/tmp"), {})
+        self.assertEqual(fleet.saved_service_models(unit, home), ("qwen3.8:27b", fleet.QWEN4_FLEET_DEFAULT))
+        with self.assertRaisesRegex(RuntimeError, "left unchanged"):
+            fleet.saved_service_models(unit, Path("/tmp/other"))
+        with self.assertRaisesRegex(RuntimeError, "left unchanged"):
+            fleet.saved_service_models("not a managed unit", home)
+
     def test_operator_defaults_preserve_explicit_settings_and_are_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

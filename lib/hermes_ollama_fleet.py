@@ -10,6 +10,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import shlex
 import signal
 import socket
 import stat
@@ -1065,6 +1066,26 @@ def refresh_managed_goal_budget(home, owner, source):
               "Existing goal counters and running gateway state were not modified.", flush=True)
 
 
+def saved_service_models(content, home):
+    """Identify model tags in our generated service, including the legacy default."""
+    commands = [line[len("ExecStart=:"):] for line in content.splitlines()
+                if line.startswith("ExecStart=:")]
+    if len(commands) != 1:
+        raise RuntimeError("Cannot identify the managed fleet command; service left unchanged.")
+    try:
+        command = [part.replace("%%", "%") for part in shlex.split(commands[0])]
+        if (len(command) < 4 or command[1] != "-u"
+                or Path(command[2]).name != "hermes_ollama_fleet.py"):
+            raise ValueError("not a managed fleet command")
+        saved = fleet_argument_parser().parse_args(command[3:])
+        if not saved.fleet_service or saved.fleet_home != home:
+            raise ValueError("wrong fleet home or mode")
+    except (ValueError, SystemExit) as exc:
+        raise RuntimeError("Cannot interpret the managed fleet command; service left unchanged.") from exc
+    model = resolve_fleet_model(saved.model or "qwen4")
+    return model, resolve_fleet_model(saved.approval_model or model)
+
+
 def launch_persistent(args, argv):
     """Start a boot-enabled user service, then attach a disposable frontend."""
     if os.environ.get("SLURM_JOB_ID") or os.environ.get("SLURM_JOBID"):
@@ -1072,9 +1093,9 @@ def launch_persistent(args, argv):
                            "Run without --persistent inside the allocated job; reuse --fleet-home to preserve sessions. "
                            "Do not launch fleet processes outside your scheduler allocation.")
     ensure_user_systemd()
-    def ctl(*parts, check=True):
+    def ctl(*parts, check=True, timeout=60):
         result = subprocess.run(["systemctl", "--user", *parts], check=False,
-                                capture_output=True, text=True, timeout=60)
+                                capture_output=True, text=True, timeout=timeout)
         if check and result.returncode:
             detail = result.stderr.strip() or result.stdout.strip() or "No diagnostic returned."
             raise RuntimeError(f"systemctl --user {' '.join(parts)} failed "
@@ -1105,17 +1126,38 @@ def launch_persistent(args, argv):
     running = state.get("ActiveState") in ("active", "activating", "reloading")
     if state.get("ActiveState") == "deactivating":
         raise RuntimeError(f"Fleet is stopping: {unit}. Wait for it to stop before launching.")
+    requested = None
     if running:
-        if not path.is_file():
-            raise RuntimeError(f"Running fleet has no managed unit file: {path}")
+        if not path.is_file() or path.stat().st_uid != os.getuid():
+            raise RuntimeError(f"Running fleet has no user-owned managed unit file: {path}")
+        existing = path.read_text()
         if not attach_only:
             requested = persistent_unit(home, argv, Path.cwd(), os.environ)
-            if path.read_text() != requested:
+            if getattr(args, "explicit_model", False):
+                previous_models = saved_service_models(existing, home)
+                next_models = (args.model, args.approval_model)
+                if previous_models != next_models:
+                    old_dirs = [line[len("WorkingDirectory="):].replace("%%", "%")
+                                for line in existing.splitlines()
+                                if line.startswith("WorkingDirectory=")]
+                    if len(old_dirs) != 1 or not Path(old_dirs[0]).is_absolute() or not Path(old_dirs[0]).is_dir():
+                        raise RuntimeError("Existing fleet working directory is unavailable; service left unchanged.")
+                    requested = persistent_unit(home, argv, Path(old_dirs[0]), os.environ)
+                    print(f"Switching persistent fleet models: {previous_models} -> {next_models}. "
+                          "Restarting only this user service; saved fleet state is retained. "
+                          "In-service jobs may be interrupted.", flush=True)
+                    ctl("stop", unit, timeout=180)
+                    stopped = systemd_service_state(ctl, unit, home)
+                    if stopped.get("ActiveState") != "inactive" or stopped.get("MainPID") != "0":
+                        raise RuntimeError("Existing fleet did not stop cleanly; refusing to replace its unit.")
+                    running = False
+            if running and existing != requested:
                 print("Existing persistent fleet has different startup settings; "
                       "attaching without applying changes. Stop the service before "
-                      "reconfiguring or upgrading its supervisor.", file=sys.stderr, flush=True)
-        attach_only = True
-        print(f"Attaching to existing persistent fleet: {unit}", flush=True)
+                      "reconfiguring non-model settings or upgrading its supervisor.", file=sys.stderr, flush=True)
+        if running:
+            attach_only = True
+            print(f"Attaching to existing persistent fleet: {unit}", flush=True)
     elif attach_only:
         raise RuntimeError(f"No running persistent fleet at {home}; launch it normally first.")
     log_path = home / "fleet-service.log"
@@ -1128,7 +1170,7 @@ def launch_persistent(args, argv):
             os.fchmod(fd, 0o600)
         finally:
             os.close(fd)
-    content = None if attach_only else persistent_unit(home, argv, Path.cwd(), os.environ)
+    content = None if attach_only else (requested or persistent_unit(home, argv, Path.cwd(), os.environ))
     if not attach_only and (not path.exists() or path.read_text() != content):
         fd, tmp = tempfile.mkstemp(prefix=".pushbutton-unit-", dir=unit_dir)
         try:
@@ -1711,9 +1753,9 @@ def run(args, stack):
         print(f"Session history and scratch files retained: {home}", flush=True)
 
 
-def main():
+def fleet_argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", nargs="?", default="qwen4", help="model tag (default: qwen4, resolves to Unsloth UD-IQ3_S + Q8_0 Engram)")
+    parser.add_argument("model", nargs="?", help="model tag (default: qwen4, resolves to Unsloth UD-IQ3_S + Q8_0 Engram)")
     parser.add_argument("--gpus", type=int, help="total GPU count (1 shares two slots; 2–16 reserve a reviewer GPU)")
     parser.add_argument("--allow-vulkan", action="store_true", help="permit Vulkan discovery for a non-Qwen4 model on an unmasked single-NVIDIA-GPU host outside scheduler jobs; require GPU residency and overlap")
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
@@ -1742,7 +1784,14 @@ def main():
     parser.add_argument("--test-context", type=int, help="actual near-capacity prompt to test; default: configured coding context")
     parser.add_argument("--ollama-no-update", action="store_true",
                         help="reuse a working installed Ollama without checking releases (install if absent)")
+    return parser
+
+
+def main():
+    parser = fleet_argument_parser()
     args = parser.parse_args()
+    args.explicit_model = args.model is not None
+    args.model = args.model or "qwen4"
     if args.attach and (not args.persistent or args.fleet_service or args.self_test or args.workers is not None):
         parser.error("--attach requires --persistent and an existing fleet")
     if args.workers is not None:
