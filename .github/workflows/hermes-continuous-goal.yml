@@ -1,0 +1,48 @@
+name: Hermes continuous goal policy
+on:
+  push:
+    paths:
+      - 'patches/hermes-continuous-goal.patch'
+      - '.github/workflows/hermes-continuous-goal.yml'
+  pull_request:
+    paths:
+      - 'patches/hermes-continuous-goal.patch'
+      - '.github/workflows/hermes-continuous-goal.yml'
+  workflow_dispatch:
+jobs:
+  goal-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        ref:
+          - 0d1146454c1f98757ec420f14ab480c29dc8367e
+          - f53fea45ee6e5a74cd44d80b1ee448a0a74877dd
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.ref }}
+          path: upstream
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.12.13'
+          enable-cache: false
+      - name: Apply exact-source patch and install locked environment
+        working-directory: upstream
+        run: |
+          git apply --check "$GITHUB_WORKSPACE/patches/hermes-continuous-goal.patch"
+          git apply "$GITHUB_WORKSPACE/patches/hermes-continuous-goal.patch"
+          python3 -m py_compile hermes_cli/goals/manager.py tests/hermes_cli/test_pushbutton_continuous_goal.py
+          uv sync --locked --python 3.14 --group dev --extra all
+      - name: Goal policy and existing wait regressions
+        working-directory: upstream
+        env:
+          OPENAI_API_KEY: ''
+          OPENROUTER_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          uv run --no-sync python -m pytest -q tests/hermes_cli/test_pushbutton_continuous_goal.py
+          uv run --no-sync python -m pytest -q tests/hermes_cli/test_goals.py -k 'TestWaitBarrier or TestJudgeDrivenWait or TestSessionTriggerBarrier'
