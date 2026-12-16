@@ -242,6 +242,10 @@ def choose_gpu_allocation(devices, count, args):
 
     def fits(gpu, model, context, mtp, slots):
         need = minimum if minimum is not None else context_vram_threshold(model, context, mtp, slots)
+        # Avoid choosing an almost-full reviewer merely because the legacy
+        # 64K preflight has no hard threshold for this tag.
+        if need is None and model == QWEN38_NATIVE_MODEL:
+            need = 18432
         return memory[gpu][1] >= (need or 0)
 
     # Prefer maximum eligible count, then strongest coding GPUs. Consider
@@ -1861,7 +1865,7 @@ def fleet_argument_parser():
     parser.add_argument("--approval-model", help="Ollama reviewer tag (default: same as coder)")
     parser.add_argument("--protect-processes", action="store_true", help="deny pkill/killall patterns; verify the installed Hermes guard without executing commands")
     parser.add_argument("--approval-deny", action="append", default=[], metavar="GLOB", help="additional Hermes approvals.deny glob; repeatable")
-    parser.add_argument("--approval-context", type=int, help="dedicated reviewer context per slot (default: coding context)")
+    parser.add_argument("--approval-context", type=int, help="dedicated reviewer context per slot (default: 64K for Qwen3.8 coding, otherwise coding context)")
     parser.add_argument("--approval-slots", type=int, choices=(1, 2), help="dedicated reviewer concurrency (default: 1)")
     parser.add_argument("--batch", type=int, choices=(256, 512, 1024, 2048), help="experimental Qwen4 prefill batch/ubatch; creates a local tuning alias")
     parser.add_argument("--context", default="auto", help="tokens or auto (Qwen4 up to 512K; Qwen3.8:27b up to native 262144; other models 64K)")
