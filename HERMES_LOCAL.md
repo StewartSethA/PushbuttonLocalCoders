@@ -1,40 +1,65 @@
 # Pushbutton Hermes Bot Mode
 
-`hermes-local` runs Hermes Desktop Bot Mode on the same hardware-aware local llama.cpp stack used by `claude-local`.
+`hermes-local` automatically selects a local backend. A working visible NVIDIA
+GPU on Linux uses the existing hardware-aware CUDA llama.cpp stack and GGUF
+planner. macOS and other hosts use native Ollama (Metal/MLX-capable runtime on
+Apple Silicon, CPU or other GPU hardware supported by Ollama elsewhere). Use
+`--ollama` to force the native path. Fleet orchestration is optional, enabled by
+`--ollama-fleet`; it remains a separate NVIDIA/Linux implementation.
 
-It shares:
+Hermes keeps its normal durable profiles, sessions, memories, skills and routines
+under `~/.hermes/`. Both ordinary backends use the same profile names.
 
-- CUDA/toolchain state under `~/.local/share/pushbutton/claude-local`
-- llama.cpp builds under the same state directory
-- GGUF downloads under `~/.cache/pushbutton/llama`
-- the same model catalogue, quant selection, context sizing, GPU placement, and V100/A100/RTX hardware planning
+## Install and run
 
-Hermes itself keeps its normal durable profiles, sessions, memories, skills, and routines under `~/.hermes/`.
-
-## Install
-
-After merge:
-
-```bash
-curl -fL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-hermes-local.sh \
-  | bash -s -- --system qwen3.6:35b
-```
-
-During development:
+In your project directory, on macOS or Linux:
 
 ```bash
-curl -fL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/refs/heads/feature/hermes-bot-frontend/install-hermes-local.sh \
-  | PUSHBUTTON_REF=feature/hermes-bot-frontend bash -s -- \
-    --system qwen3.6:35b
+bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-hermes-local.sh) qwen3.8:27b --tui
 ```
 
-Subsequent launches:
+Subsequent launches and resumption:
 
 ```bash
-hermes-local qwen3.6:35b
+export PATH="$HOME/.local/bin:$PATH"
+hermes-local qwen3.8:27b --tui
+hermes-local qwen3.8:27b --tui --resume
 ```
 
-The default frontend is Hermes Desktop. Bot Mode is built into current Hermes Desktop and enabled by default.
+The native path also remembers its last model selection, allowing
+`hermes-local --tui --resume` without a model argument. `--select` prompts for
+Ollama tags on native hosts and opens the hardware-aware model selector on CUDA.
+`--desktop` and `--cli` remain available. To resume in a terminal, use `--tui`
+(default for native resume) or `--cli`. Desktop has its own session picker.
+
+Native Ollama uses the ordinary shared model store, a private loopback daemon,
+and one loaded model at a time. It installs Ollama in user space if absent and
+never restarts the existing system or desktop Ollama daemon. Model tags are
+Ollama registry tags, not CUDA-specific GGUF selectors; `--local-cache` selects
+an alternate Ollama model store and `--slots` selects daemon parallelism. The
+native path intentionally stops its owned daemon when the terminal session ends;
+for Desktop it stays alive in the launching terminal until Ctrl-C. It does not
+support the CUDA `--local-keep-servers` switch. Sessions and model files survive.
+
+`--context auto` (native default) chooses a conservative context tier; for the
+known `qwen3.8:27b` model on sufficient unified/host memory the native 262144-token
+window is attempted first, then smaller tiers if the real inference/context probe
+fails. Other models start at 65536 tokens. Use `--context N` / `--local-context N`
+to explicitly choose a context of at least 64000 tokens; an explicit context is
+never silently reduced. The launcher tests the actual local OpenAI-compatible
+route and reads the running model's context from Ollama before starting Hermes.
+On Apple Silicon it also checks reported GPU residency. Hardware fit and speed
+still depend on the selected tag, quant, available memory and Ollama version.
+
+Optional research fleet (Linux/NVIDIA):
+
+```bash
+hermes-local qwen3.8:27b --ollama-fleet --gpus 4 --context auto --tui
+```
+
+The original `hermes-local --ollama-fleet MODEL ...` spelling remains supported.
+Fleet persistence and fleet session homes are only needed for fleet-specific
+workflows, not ordinary sessions.
 
 ## Models
 
@@ -60,7 +85,7 @@ hermes-local \
   qwen3.8:27b
 ```
 
-Supported built-ins are the same catalogue as `claude-local`:
+For native Ollama, supply an installed/pullable Ollama tag. CUDA built-ins are the same catalogue as `claude-local`:
 
 - `qwen3.6:35b`
 - `qwen3.8:27b`
@@ -77,7 +102,7 @@ The first launch creates durable Hermes profiles. With the default prefix they a
 - `pushbutton-reviewer` — correctness / regression review; Opus-role model
 - `pushbutton-deep` — architecture / difficult debugging; Fable-role model
 
-The launcher updates only the model endpoint/configuration required to reach the current local llama.cpp servers. Hermes memory, sessions, skills, routines, and user-edited `SOUL.md` files remain durable between launches.
+The launcher updates the model endpoint/configuration required to reach the selected local backend. Hermes memory, sessions, skills, routines, and user-edited `SOUL.md` files remain durable between launches.
 
 Profile descriptions are populated so Hermes Kanban/decomposition can route work by role. The manager profile is configured as the Kanban orchestrator and defaults unmatched work to the coder profile.
 

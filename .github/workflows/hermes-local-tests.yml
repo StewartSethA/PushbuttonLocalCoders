@@ -5,6 +5,8 @@ on:
     paths:
       - hermes-local
       - lib/hermes_ollama_fleet.py
+      - lib/hermes_local_ollama.py
+      - tests/test_hermes_local_ollama.py
       - hermes-python
       - lib/hermes_runtime_python.py
       - tests/test_hermes_runtime_python.py
@@ -44,6 +46,8 @@ on:
     paths:
       - hermes-local
       - lib/hermes_ollama_fleet.py
+      - lib/hermes_local_ollama.py
+      - tests/test_hermes_local_ollama.py
       - hermes-python
       - lib/hermes_runtime_python.py
       - tests/test_hermes_runtime_python.py
@@ -108,3 +112,16 @@ jobs:
           python3 -m unittest discover -s tests -p test_ollama_parallel_probe.py -v
           python3 -m unittest discover -s tests -p test_native_claude_ollama.py -v
           bash tests/test_install_ollama.sh
+
+  native-launcher-tests:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native launch and resume (mock services; no GPU required)
+        run: |
+          bash -n hermes-local
+          python3 -m py_compile lib/hermes_local_ollama.py
+          python3 -m unittest discover -s tests -p test_hermes_local_ollama.py -v
