@@ -3,7 +3,12 @@
 set -euo pipefail
 
 SELF="${BASH_SOURCE[0]}"
-command -v readlink >/dev/null 2>&1 && SELF="$(readlink -f "$SELF" 2>/dev/null || printf '%s' "$SELF")"
+# BSD readlink (including older macOS) need not support -f. Resolve the
+# installed symlink so the adjacent lib/ directory is found on every platform.
+while [[ -L "$SELF" ]]; do
+    LINK="$(readlink "$SELF")" || exit 1
+    if [[ "$LINK" == /* ]]; then SELF="$LINK"; else SELF="$(dirname "$SELF")/$LINK"; fi
+done
 ROOT="$(cd "$(dirname "$SELF")" && pwd)"
 PLAN_PY="$ROOT/lib/claude_local_plan.py"
 HOSTCC_SH="$ROOT/lib/claude_local_hostcc.sh"
@@ -40,7 +45,8 @@ have_cmd() { command -v "$1" >/dev/null 2>&1; }
 usage() {
 cat <<'EOF'
 Usage:
-  hermes-local --ollama-fleet [MODEL] [--gpus N] [--persistent] [--tui] [--help]
+  hermes-local [MODEL ...] [--tui|--cli|--desktop] [--resume]
+  hermes-local [MODEL] --ollama-fleet [--gpus N] [--persistent] [--tui]
   hermes-local --ollama-fleet [--fleet-home PATH] --workers N
   hermes-local --ollama-fleet --persistent --attach [--fleet-home PATH] [--tui]
   hermes-local [MODEL [MODEL [MODEL [MODEL]]]] [options]
@@ -61,6 +67,12 @@ Hermes frontends:
   --tui                  Hermes TUI using the manager profile
   --cli                  Hermes classic CLI using the manager profile (default on headless SSH)
   --resume               Resume latest manager session for TUI/CLI
+
+Backend selection:
+  Automatic: native Ollama on macOS or non-NVIDIA hosts; CUDA llama.cpp on NVIDIA Linux.
+  --ollama              Force native Ollama regardless of hardware
+  --ollama-fleet        Opt into NVIDIA Ollama fleet mode (flag can follow MODEL)
+  --context N           Context tokens (--local-context is an alias; auto on native Ollama)
 
 Harness options:
   --select              choose models interactively before provisioning
@@ -619,26 +631,66 @@ launch_hermes() {
     esac
 }
 
-# Fleet mode has its own Ollama-only options and does not provision llama.cpp.
-if [[ ${1:-} == --ollama-fleet ]]; then
-    shift
-    exec python3 "$ROOT/lib/hermes_ollama_fleet.py" "$@"
-fi
+# Dispatch before the CUDA parser, and before any dependencies are provisioned.
+# Retain the ordinary command and recognize the fleet flag in either position.
+dispatch_backend() {
+    local arg os fleet=0 native=0 info=0 i count=0
+    local -a forwarded=()
+    for arg in "$@"; do
+        case "$arg" in
+            --ollama-fleet) fleet=1 ;;
+            --ollama) native=1 ;;
+            --help|-h|--folders|--system-info) info=1; forwarded+=("$arg"); count=$((count+1)) ;;
+            *) forwarded+=("$arg"); count=$((count+1)) ;;
+        esac
+    done
+    if ((fleet)); then
+        ((native == 0)) || die "choose --ollama or --ollama-fleet, not both"
+        # Allow the same bare --resume as the ordinary launcher, while keeping
+        # the fleet's existing explicit session ID and persistence validation.
+        local -a fleet_args=()
+        for ((i=0; i<count; i++)); do
+            arg="${forwarded[$i]}"
+            fleet_args+=("$arg")
+            if [[ "$arg" == --resume ]] && { [[ $((i+1)) -eq $count ]] || [[ "${forwarded[$((i+1))]}" == -* ]]; }; then
+                fleet_args+=(latest)
+            fi
+        done
+        exec python3 "$ROOT/lib/hermes_ollama_fleet.py" ${fleet_args[@]+"${fleet_args[@]}"}
+    fi
+    ((info == 0)) || return 0
+    os="$(uname -s 2>/dev/null || true)"
+    if [[ "$os" == Darwin ]]; then
+        native=1
+    elif [[ "$os" == Linux ]]; then
+        if ! have_cmd nvidia-smi || ! nvidia-smi >/dev/null 2>&1 || [[ "${CUDA_VISIBLE_DEVICES-unset}" == '' || "${CUDA_VISIBLE_DEVICES-unset}" == -1 ]]; then
+            native=1
+        fi
+    fi
+    if ((native)); then
+        have_cmd python3 || die "python3 is required for native Ollama"
+        [[ -f "$ROOT/lib/hermes_local_ollama.py" ]] || die "native Ollama launcher missing; reinstall hermes-local"
+        exec python3 "$ROOT/lib/hermes_local_ollama.py" ${forwarded[@]+"${forwarded[@]}"}
+    fi
+}
 
+DISPATCHED=0
 while (($#)); do
+    if ((DISPATCHED == 0)); then dispatch_backend "$@"; DISPATCHED=1; fi
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --select) SELECT=1; shift ;;
+        --ollama) shift ;; # informational flags were handled before dispatch
         --desktop) UI=desktop; SELECT_ARGS+=("$1"); shift ;;
         --tui) UI=tui; SELECT_ARGS+=("$1"); shift ;;
         --cli) UI=cli; SELECT_ARGS+=("$1"); shift ;;
-        --resume) RESUME=1; SELECT_ARGS+=("$1"); shift ;;
+        --resume) RESUME=1; SELECT_ARGS+=("$1"); shift; [[ "${1:-}" != latest ]] || shift ;;
         --local-cache) [[ $# -ge 2 ]] || die "--local-cache needs a directory"; export CLAUDE_LOCAL_CACHE="$2"; SELECT_ARGS+=("$1" "$2"); shift 2 ;;
         --folders|--system-info) FOLDERS_ONLY=1; shift ;;
         --quiet) QUIET=1; SELECT_ARGS+=("$1"); shift ;;
         --no-telemetry) NO_TELEMETRY=1; SELECT_ARGS+=("$1"); shift ;;
         --no-parallel) PUSHBUTTON_NO_PARALLEL=1; SELECT_ARGS+=("$1"); shift ;;
-        --local-context) [[ $# -ge 2 ]] || die "--local-context needs a value"; CTX="$2"; shift 2 ;;
+        --local-context|--context) [[ $# -ge 2 ]] || die "$1 needs a value"; CTX="$2"; [[ "$CTX" != auto ]] || CTX=262144; shift 2 ;;
         --slots) [[ $# -ge 2 ]] || die "--slots needs a value"; SLOTS="$2"; shift 2 ;;
         --local-client-context) [[ $# -ge 2 ]] || die "--local-client-context needs a value"; CLIENT_CTX="$2"; CLIENT_CTX_EXPLICIT=1; shift 2 ;;
         --local-port-base) [[ $# -ge 2 ]] || die "--local-port-base needs a value"; PORT_BASE="$2"; SELECT_ARGS+=("$1" "$2"); shift 2 ;;
@@ -650,6 +702,7 @@ while (($#)); do
         *) MODELS+=("$1"); shift ;;
     esac
 done
+if ((DISPATCHED == 0)); then dispatch_backend; fi
 
 if ((NO_TELEMETRY)); then
     export DISABLE_TELEMETRY=1 DISABLE_ERROR_REPORTING=1 DO_NOT_TRACK=1

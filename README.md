@@ -12,7 +12,27 @@ bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocal
 bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-coder-local.sh) --select
 ```
 
-**Hermes persistent Qwen4 research fleet (automatic GPU count)**
+**Hermes (ordinary local session, automatic hardware selection)**
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-hermes-local.sh) qwen3.8:27b --tui
+```
+
+Resume with the same model from the project directory:
+
+```bash
+hermes-local qwen3.8:27b --tui --resume
+```
+
+On macOS this uses native Ollama (Apple Silicon acceleration), and on Linux with a
+working visible NVIDIA GPU it uses the existing CUDA llama.cpp planner. Other
+hosts use native Ollama, which selects the hardware supported by its installed
+runtime, including CPU. `--ollama` explicitly selects native Ollama. Native
+sessions verify the configured context before opening Hermes and reuse the
+same durable manager profile; `--context auto` is the native default. `--select`
+allows interactive choice. No systemd service or approval GPU is needed.
+
+**Optional Hermes persistent Qwen4 research fleet (Linux/NVIDIA, automatic GPU count)**
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocalCoders/main/install-hermes-local.sh) --ollama-fleet qwen4 --context auto --mtp 3 --approval-slots 2 --approval-context 65536 --fleet-home "$HOME/.local/state/pushbutton/hermes-main" --persistent --tui
@@ -20,7 +40,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/StewartSethA/PushbuttonLocal
 
 Each command downloads the current installer, refreshes the managed checkout, installs user-local launchers, and runs the frontend. Run in an interactive Bash terminal from your project directory. Process substitution keeps the terminal available to the interactive frontend. No `--system` flag is needed; launchers are installed in `~/.local/bin`. Load required host dependencies and GPU drivers through your site's environment before running on shared machines. Default Pushbutton installation never invokes privileged package managers or elevation. Missing required host tools are reported; optional download helpers fall back without elevation. Explicit system-wide installation is a separate opt-in, not needed for any quickstart.
 
-The Hermes command selects up to 16 eligible visible GPUs, subject to the free-VRAM preflight, using one dedicated approval GPU and the rest for coding. It explicitly enables MTP depth 3, two approval slots, 65536-token approval context, automatic coding context, the TUI, and the stable persistent fleet home. It starts a fleet if absent, attaches without restarting when the model is unchanged or omitted, and automatically restarts the same persistent fleet if an explicitly selected model (or its approval model) differs. The fleet home, working directory and saved sessions are retained; jobs inside the service may be interrupted. Other differing settings require a deliberate restart. Use `--attach` for a non-disruptive reconnect regardless of the model argument. The dedicated approval configuration requires at least two fitting GPUs. For a single GPU omit `--approval-context 65536` to share the coding context. Persistent mode requires a working systemd user manager and permission to retain the allocated GPUs; on Slurm clusters, run within your allocated GPU job and omit `--persistent` (the launcher refuses to start a systemd user service inside a Slurm job). Keep the same `--fleet-home` for saved sessions, but compute cannot persist past the job's allocation. On BYU's 16 GB T4s use a smaller supported model and context, rather than the Qwen4 fleet preset.
+The optional fleet command selects up to 16 eligible visible GPUs, subject to the free-VRAM preflight, using one dedicated approval GPU and the rest for coding. It explicitly enables MTP depth 3, two approval slots, 65536-token approval context, automatic coding context, the TUI, and the stable persistent fleet home. It starts a fleet if absent, attaches without restarting when the model is unchanged or omitted, and automatically restarts the same persistent fleet if an explicitly selected model (or its approval model) differs. The fleet home, working directory and saved sessions are retained; jobs inside the service may be interrupted. Other differing settings require a deliberate restart. Use `--attach` for a non-disruptive reconnect regardless of the model argument. The dedicated approval configuration requires at least two fitting GPUs. For a single GPU omit `--approval-context 65536` to share the coding context. Persistent mode requires a working systemd user manager and permission to retain the allocated GPUs; on Slurm clusters, run within your allocated GPU job and omit `--persistent` (the launcher refuses to start a systemd user service inside a Slurm job). Keep the same `--fleet-home` for saved sessions, but compute cannot persist past the job's allocation. On BYU's 16 GB T4s use a smaller supported model and context, rather than the Qwen4 fleet preset.
 
 To add the installed commands to the current shell:
 
