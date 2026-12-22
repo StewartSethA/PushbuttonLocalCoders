@@ -597,7 +597,8 @@ configure_bots() {
 }
 
 launch_hermes() {
-    local mode="$UI" status
+    local mode="$UI" status=0 tty_fd
+    local -a launch=()
     if [[ "$mode" == auto ]]; then
         mode=desktop
         if [[ -n "${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}" && -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
@@ -619,13 +620,31 @@ launch_hermes() {
                 die "A managed model server or guard stopped; shutting down this session."
             fi
             ;;
-        tui)
-            say "Launching Hermes TUI with profile $MANAGER_PROFILE"
-            if [[ $RESUME -eq 1 ]]; then hermes -p "$MANAGER_PROFILE" --tui --resume latest; else hermes -p "$MANAGER_PROFILE" --tui; fi
-            ;;
-        cli)
-            say "Launching Hermes CLI with profile $MANAGER_PROFILE"
-            if [[ $RESUME -eq 1 ]]; then hermes -p "$MANAGER_PROFILE" --resume latest; else hermes -p "$MANAGER_PROFILE"; fi
+        tui|cli)
+            if [[ "$mode" == tui ]]; then
+                say "Launching Hermes TUI with profile $MANAGER_PROFILE"
+            else
+                say "Launching Hermes CLI with profile $MANAGER_PROFILE"
+            fi
+            # Explicit --cli overrides a saved display.interface=tui or
+            # HERMES_TUI=1. Relying on the implicit default can start the
+            # wrong frontend and exit when output is piped.
+            launch=(-p "$MANAGER_PROFILE" "--$mode")
+            if [[ $RESUME -eq 1 ]]; then launch+=(--resume latest); fi
+            # curl | bash, tee and SSH logging can consume stdin or redirect
+            # stdout. An interactive frontend needs both on the real terminal.
+            if [[ ! -t 0 || ! -t 1 || ! -t 2 ]] && { exec {tty_fd}<>/dev/tty; } 2>/dev/null; then
+                say "Reattaching Hermes frontend to the controlling terminal."
+                hermes "${launch[@]}" <&"$tty_fd" >&"$tty_fd" 2>&"$tty_fd" || status=$?
+                exec {tty_fd}>&-
+            else
+                hermes "${launch[@]}" || status=$?
+            fi
+            if ((status != 0)); then
+                warn "Hermes $mode frontend exited with status $status after model startup. Check the Hermes profile logs or retry with --tui/--cli from an interactive terminal."
+                warn "Profile: $MANAGER_PROFILE; model backend startup completed successfully."
+            fi
+            return "$status"
             ;;
         *) die "unknown UI mode: $UI" ;;
     esac

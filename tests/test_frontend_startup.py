@@ -218,7 +218,39 @@ say(){ :; }
 hermes(){ echo "$*"; }
 launch_hermes
 """)
-        self.assertEqual(result.stdout.strip(), "-p team-manager")
+        self.assertEqual(result.stdout.strip(), "-p team-manager --cli")
+
+    def test_hermes_cli_propagates_status_with_diagnostic(self):
+        result = self.run_functions("hermes-local", ["launch_hermes"], """
+UI=cli MANAGER_PROFILE=team-manager RESUME=1
+say(){ :; }
+warn(){ echo "$*" >&2; }
+hermes(){ echo "$*"; return 2; }
+rc=0
+launch_hermes || rc=$?
+[[ $rc == 2 ]]
+""")
+        self.assertEqual(result.stdout.strip(), "-p team-manager --cli --resume latest")
+        self.assertIn("frontend exited with status 2", result.stderr)
+
+    @unittest.skipUnless(shutil.which("script") and sys.platform.startswith("linux"),
+                         "util-linux script required for controlling PTY")
+    def test_hermes_terminal_reattached_when_piped(self):
+        script = self.root / "terminal-test.sh"
+        script.write_text("set -euo pipefail\n" +
+                          shell_function("hermes-local", "launch_hermes") + """
+UI=cli MANAGER_PROFILE=team-manager RESUME=0
+say(){ echo "$*"; }
+warn(){ echo "$*" >&2; }
+hermes(){ [[ -t 0 && -t 1 && -t 2 ]] || return 2; echo "TERM_OK $*"; }
+launch_hermes </dev/null | tee /dev/null
+""")
+        result = subprocess.run(["script", "-q", "-e", "-c",
+                                 "bash " + shlex.quote(str(script)), "/dev/null"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("TERM_OK -p team-manager --cli", result.stdout)
+        self.assertIn("Reattaching Hermes frontend", result.stdout)
 
     def test_hermes_desktop_handoff_keeps_guard_alive(self):
         self.run_functions("hermes-local", ["launch_hermes"], """
