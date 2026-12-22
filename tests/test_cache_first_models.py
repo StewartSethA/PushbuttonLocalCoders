@@ -125,6 +125,46 @@ class CacheFirstTests(unittest.TestCase):
             manifest = download.prepare(SPEC, self.cache, self.work)
         self.assertEqual(pathlib.Path(manifest["model_path"]).stat().st_ino, target.stat().st_ino)
 
+    def test_external_hf_cache_discovered_without_network(self):
+        hub = self.cache / "external-hub"
+        external = hub / self.root.name / "snapshots" / REV
+        external.mkdir(parents=True)
+        path = external / self.path.name
+        path.write_bytes(gguf())
+        with mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hub)}), \
+                mock.patch.object(source, "safe_open", side_effect=AssertionError("network")):
+            manifest = download.prepare(SPEC, self.cache, self.work)
+        self.assertEqual(manifest["model_path"], str(path))
+        self.assertEqual(manifest["download_bytes"], 0)
+
+    def test_large_local_gguf_header(self):
+        key = b"tokenizer.padding"
+        name = b"weight"
+        padding = b"x" * (source.MAX_PREFIX + 1024)
+        header = b"GGUF" + struct.pack("<IQQ", 3, 1, 1)
+        header += struct.pack("<Q", len(key)) + key + struct.pack("<IQ", 8, len(padding)) + padding
+        header += struct.pack("<Q", len(name)) + name + struct.pack("<IQIQ", 1, 8, 0, 0)
+        self.path.write_bytes(header + bytes((-len(header)) % 32) + bytes(32))
+        with mock.patch.object(source, "safe_open", side_effect=AssertionError("network")):
+            self.assertIsNotNone(source.find_cached(SPEC, self.cache))
+        self.path.write_bytes(self.path.read_bytes()[:-1])
+        self.assertIsNone(source.find_cached(SPEC, self.cache))
+
+    def test_legacy_unversioned_repository_and_unlisted_quant(self):
+        repo = "unsloth/Qwen3.8-27B-GGUF"
+        directory = self.cache / ("models--" + repo.replace("/", "--")) / "main"
+        directory.mkdir(parents=True)
+        path = directory / "Qwen3.8-27B-UD-IQ4_XS.gguf"
+        path.write_bytes(gguf())
+        gpu = planner.GPU(1, "RTX 3090", 24576, 24000, "8.6")
+        with mock.patch.object(source, "safe_open", side_effect=AssertionError("network")):
+            plan = planner.plan(["qwen3.8:27b@gpu=1"], [gpu], 262144)
+            row = plan["servers"][0]
+            self.assertEqual(row["profile"]["quant"], "UD-IQ4_XS")
+            manifest = download.prepare(row["profile"]["hf_spec"], self.cache, self.work)
+        self.assertEqual(manifest["model_path"], str(path))
+        self.assertEqual(manifest["download_bytes"], 0)
+
     def test_missing_shard_is_not_cache_hit(self):
         data = {"sha": REV, "siblings": [
             {"rfilename": f"model-IQ3_XXS-{i:05d}-of-00002.gguf", "size": 16} for i in (1, 2)]}

@@ -511,7 +511,31 @@ def cache_ranked_profiles(profiles, settings=None):
         except (ValueError, OSError):
             found = None
         ranked.append(replace(profile, cached=bool(found)))
-    ranked = tuple(sorted(ranked, key=lambda p: not p.cached))
+    # A previously downloaded but non-catalogued quant must count as a
+    # usable cached model, not cause an unrelated default quant download.
+    import cpu_platform
+    existing = {(p.repo, p.quant.upper()) for p in profiles}
+    for repo in dict.fromkeys(p.repo for p in profiles if p.repo and not p.source_spec):
+        template = next(p for p in profiles if p.repo == repo and not p.source_spec)
+        # Models with special resident-weight assumptions require a curated
+        # estimate; do not guess their VRAM requirement from GGUF byte size.
+        if template.gpu_weight_mib is not None:
+            continue
+        for quant in gguf_source.local_quant_selectors(cache, repo):
+            if (repo, quant) in existing:
+                continue
+            try:
+                found = gguf_source.find_cached(f"{repo}:{quant}", cache)
+            except (ValueError, OSError):
+                found = None
+            if found:
+                nearest = min((p for p in profiles if p.repo == repo),
+                              key=lambda p: abs(cpu_platform.quant_bpw(p.quant) - cpu_platform.quant_bpw(quant)))
+                ranked.append(replace(template, quant=quant, cached=True,
+                                      quality=nearest.quality,
+                                      weight_mib=sum(f["size"] for f in found[1]) / 2**20,
+                                      note="Locally validated, non-catalogued quant"))
+    ranked = tuple(sorted(ranked, key=lambda p: (not p.cached, -p.quality)))
     settings = settings or {}
     cached = tuple(p for p in ranked if p.cached)
     if (cached and not any(settings.get(key) for key in ("quant", "bits"))

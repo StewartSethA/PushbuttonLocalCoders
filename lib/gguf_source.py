@@ -19,6 +19,7 @@ import email.utils
 from datetime import datetime, timezone
 
 MAX_PREFIX = 8 * 1024 * 1024
+MAX_LOCAL_GGUF_PREFIX = 64 * 1024 * 1024
 HF_HOST = "huggingface.co"
 _REJECTED_AUTH = set()
 _RATE_LIMITED_UNTIL = 0.0
@@ -171,10 +172,25 @@ def configured_cache():
             or os.environ.get("HF_HUB_CACHE"))
 
 
+def cache_search_roots(cache):
+    """Search configured storage first, then established HF/llama caches."""
+    home = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache")
+    hf_home = pathlib.Path(os.environ.get("HF_HOME") or home / "huggingface")
+    candidates = [cache, os.environ.get("HF_HUB_CACHE"),
+                  os.environ.get("HUGGINGFACE_HUB_CACHE"), hf_home / "hub",
+                  os.environ.get("LLAMA_CACHE"), home / "llama.cpp"]
+    for extra in os.environ.get("PUSHBUTTON_MODEL_SEARCH_PATH", "").split(os.pathsep):
+        if extra:
+            candidates.append(extra)
+    return list(dict.fromkeys(pathlib.Path(p).expanduser().resolve()
+                              for p in candidates if p))
+
+
 def repo_roots(cache, repo):
-    root = pathlib.Path(cache).expanduser().resolve()
     name = "models--" + repo.replace("/", "--")
-    return [root / prefix / name for prefix in ("", "hub", "hf/hub", "llama")]
+    return list(dict.fromkeys(root / prefix / name
+                 for root in cache_search_roots(cache)
+                 for prefix in ("", "hub", "hf/hub", "llama")))
 
 
 def local_metadata(cache, repo, revision="main"):
@@ -230,7 +246,8 @@ def local_file_candidates(cache, repo, revision, item, include_flat=True):
     # Flat llama.cpp paths are unversioned; only use for the mutable main
     # selector, with the exact inventory size, never for an explicit commit.
     if include_flat:
-        yield pathlib.Path(cache).expanduser().resolve() / (repo.replace("/", "_") + "_" + name.replace("/", "_"))
+        for base in cache_search_roots(cache):
+            yield base / (repo.replace("/", "_") + "_" + name.replace("/", "_"))
 
 
 def complete_local_file(path, size):
@@ -269,9 +286,23 @@ def cached_files(cache, source, data):
     return files
 
 
+def cache_debug(message):
+    if os.environ.get("PUSHBUTTON_CACHE_DEBUG") == "1":
+        print("[pushbutton] Cache: " + message, file=sys.stderr)
+
+
 def validate_legacy_file(path, size):
+    limit = min(MAX_PREFIX, size)
     with path.open("rb") as stream:
-        read_gguf_metadata(stream.read(min(MAX_PREFIX, size)), file_size=size)
+        while True:
+            stream.seek(0)
+            try:
+                return read_gguf_metadata(stream.read(limit), file_size=size,
+                                          max_prefix=MAX_LOCAL_GGUF_PREFIX)
+            except _NeedMore:
+                if limit >= min(MAX_LOCAL_GGUF_PREFIX, size):
+                    raise ValueError("GGUF header exceeds local validation limit or is incomplete")
+                limit = min(limit * 2, size, MAX_LOCAL_GGUF_PREFIX)
 
 
 def recover_cached_inventory(cache, source):
@@ -303,10 +334,61 @@ def recover_cached_inventory(cache, source):
                     # uninspected files; don't replace the online main manifest.
                     return {**data, "siblings": [e for e in entries
                               if e["rfilename"] in {f["name"] for f in selected}]}, selected
-                except (OSError, ValueError, UnicodeError):
+                except (OSError, ValueError, UnicodeError) as error:
+                    if entries:
+                        cache_debug(f"{directory}: {error}")
                     continue
     if source["revision"] == "main" and local_metadata(cache, repo) is None:
-        base = pathlib.Path(cache).expanduser().resolve()
+        # Old hf download --local-dir layouts have no immutable revision.
+        # Restrict them to directory names that identify the exact repository.
+        unversioned = list(dict.fromkeys(
+            [p for root in repo_roots(cache, repo) for p in (root, root / "main")]
+            + [base / repo for base in cache_search_roots(cache)]))
+        for directory in unversioned:
+            found = recover_unversioned_inventory(directory, source)
+            if found:
+                return found
+        for base in cache_search_roots(cache):
+            files = recover_flat_inventory(base, source)
+            if files:
+                return files
+    return None
+
+
+def recover_unversioned_inventory(directory, source):
+    from pushbutton_download import select_files
+    if not directory.is_dir():
+        return None
+    entries = []
+    try:
+        for path in directory.iterdir():
+            # Include quant subdirectories but not immutable revision, blob,
+            # or snapshot directories; those are handled separately.
+            paths = [path] if path.is_file() else (
+                path.rglob("*.gguf") if re.fullmatch(r"(?:UD-)?(?:IQ|Q|BF|F)\d[A-Za-z0-9_.-]*", path.name, re.I) else [])
+            for file in paths:
+                if file.suffix.lower() != ".gguf":
+                    continue
+                size = file.stat().st_size
+                if complete_local_file(file, size):
+                    entries.append({"rfilename": file.relative_to(directory).as_posix(), "size": size})
+        data = {"id": source["repo"], "siblings": entries, "local_only": True}
+        selected = select_files(data, source["selector"])
+        for item in selected:
+            path = directory / item["name"]
+            validate_legacy_file(path, item["size"])
+            item["local_path"] = str(path)
+        return data, selected
+    except (OSError, ValueError, UnicodeError) as error:
+        if entries:
+            cache_debug(f"{directory}: {error}")
+    return None
+
+
+def recover_flat_inventory(base, source):
+    from pushbutton_download import select_files
+    repo = source["repo"]
+    if base.is_dir():
         prefix = repo.replace("/", "_") + "_"
         entries = []
         try:
@@ -321,9 +403,50 @@ def recover_cached_inventory(cache, source):
                 validate_legacy_file(path, item["size"])
                 item["local_path"] = str(path)
             return data, selected
-        except (OSError, ValueError, UnicodeError):
-            pass
+        except (OSError, ValueError, UnicodeError) as error:
+            if entries:
+                cache_debug(f"{base}: {error}")
     return None
+
+
+def local_quant_selectors(cache, repo):
+    """Candidate quant suffixes from local repo-scoped filenames only."""
+    names = set()
+    metadata = local_metadata(cache, repo)
+    if metadata:
+        for entry in metadata["siblings"]:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("rfilename", "")
+            try:
+                _filename(name)
+                size = entry.get("size") or (entry.get("lfs") or {}).get("size")
+                if not name.lower().endswith(".gguf") or type(size) is not int or size <= 0:
+                    continue
+                item = {"name": name, "sha256": (entry.get("lfs") or {}).get("sha256")}
+                if any(complete_local_file(p, size) for p in local_file_candidates(
+                        cache, repo, metadata.get("sha"), item)):
+                    names.add(name)
+            except (ValueError, TypeError, AttributeError):
+                continue
+    for root in repo_roots(cache, repo):
+        if root.is_dir():
+            names.update(path.name for path in root.rglob("*.gguf"))
+    for base in cache_search_roots(cache):
+        prefix = repo.replace("/", "_") + "_"
+        if base.is_dir():
+            names.update(path.name[len(prefix):] for path in base.glob(prefix + "*.gguf"))
+            directory = base / repo
+            if directory.is_dir():
+                names.update(path.name for path in directory.rglob("*.gguf"))
+    quants = set()
+    for filename in names:
+        name = pathlib.PurePosixPath(filename).name
+        match = re.search(r"(?:^|[-.])((?:UD-)?(?:IQ|Q|TQ|MXFP|NVFP|FP|BF|F)[0-9]+(?:_[A-Z0-9]+)*)"
+                          r"(?=(?:-[0-9]{5}-OF-[0-9]{5})?\.GGUF$)", name, re.I)
+        if match and not re.search(r"mmproj|(?:^|[-.])mtp(?:[-.]|$)", name, re.I):
+            quants.add(match[1].upper())
+    return sorted(quants)
 
 
 def find_cached(text, cache):
@@ -347,7 +470,10 @@ def find_cached(text, cache):
                 files = cached_files(cache, {**source, "revision": directory.name}, older)
                 if files:
                     return older, files
-    return recover_cached_inventory(cache, source)
+    found = recover_cached_inventory(cache, source)
+    if not found:
+        cache_debug(f"No complete {text} in " + ", ".join(map(str, cache_search_roots(cache))))
+    return found
 
 
 def _filename(name):
@@ -583,13 +709,13 @@ class _NeedMore(ValueError):
     pass
 
 
-def read_gguf_metadata(data, file_size=None):
+def read_gguf_metadata(data, file_size=None, max_prefix=MAX_PREFIX):
     """Read GGUF v2/v3 metadata only; never parse tensors or execute model code."""
     offset = 0
 
     def take(size):
         nonlocal offset
-        if size > MAX_PREFIX or offset + size > MAX_PREFIX:
+        if size > max_prefix or offset + size > max_prefix:
             raise ValueError("GGUF metadata exceeds safety limit")
         if offset + size > len(data):
             raise _NeedMore("Incomplete GGUF metadata prefix")
@@ -610,10 +736,13 @@ def read_gguf_metadata(data, file_size=None):
         if kind in formats:
             return number(formats[kind])
         if kind == 8:
+            if not keep:
+                take(number("Q"))
+                return None
             return string()
         if kind == 9:
             element, count = number("I"), number("Q")
-            if count > MAX_PREFIX or element == 9:
+            if count > max_prefix or element == 9:
                 raise ValueError("Unsupported GGUF metadata array")
             if element in formats and not keep:
                 take(count * struct.calcsize("<" + formats[element]))
@@ -757,6 +886,7 @@ def resolve_source(text):
     cache = configured_cache()
     local = pathlib.Path(item["local_path"]) if item.get("local_path") else (cache_directory(cache, resolved) / item["name"] if cache else None)
     limit = min(128 * 1024, item["size"])
+    max_prefix = MAX_LOCAL_GGUF_PREFIX if local and local.is_file() else MAX_PREFIX
     while True:
         if local and local.is_file() and local.stat().st_size == item["size"] and not pathlib.Path(
                 str(local) + ".aria2").exists():
@@ -774,12 +904,12 @@ def resolve_source(text):
                     raise ValueError("Invalid GGUF prefix range")
                 prefix = response.read(limit)
         try:
-            info = architecture(read_gguf_metadata(prefix))
+            info = architecture(read_gguf_metadata(prefix, max_prefix=max_prefix))
             break
         except _NeedMore:
-            if limit >= min(MAX_PREFIX, item["size"]):
+            if limit >= min(max_prefix, item["size"]):
                 raise ValueError("Cannot derive KV/context within bounded GGUF metadata prefix")
-            limit = min(limit * 4, MAX_PREFIX, item["size"])
+            limit = min(limit * 4, max_prefix, item["size"])
     selector = resolved["selector"] or item["name"]
     quant = re.search(r"(?:^|[-._/])((?:UD-)?(?:(?:IQ|Q|BF|F)\d[A-Za-z0-9_]*|(?:MX|NV)FP\d))",
                       selector, re.I)

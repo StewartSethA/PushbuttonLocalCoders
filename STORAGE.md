@@ -86,6 +86,16 @@ finalized GGUF files can be reused when all shards and their supported tensor
 data extents validate locally; unknown tensor formats require size metadata.
 No new copy of a completed model is downloaded merely to change the cache layout.
 
+Cache lookup also searches the normal Hugging Face Hub and llama.cpp cache
+locations (including `HF_HOME`, `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`,
+`XDG_CACHE_HOME` and `LLAMA_CACHE`), even when downloads are configured for a
+different directory. Add colon-separated extra roots with
+`PUSHBUTTON_MODEL_SEARCH_PATH`. Repository-scoped legacy directories and
+local quantizations missing from the curated catalog are recognized when they
+can be verified and safely planned. Set `PUSHBUTTON_CACHE_DEBUG=1` to report
+searched caches and validation failures without revealing credentials.
+
+
 For offline checks, store the Hugging Face model API response at
 `<cache>/models--OWNER--REPO/metadata.json` (online checks also cache this response).
 Complete cached weights use this inventory without a network request even
