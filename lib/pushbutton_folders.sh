@@ -19,7 +19,7 @@
 # Successful API responses are cached atomically at the first path above.
 # HF_HUB_OFFLINE=1 (or PUSHBUTTON_HF_OFFLINE=1) uses local metadata immediately.
 # Offline manifests describe a known snapshot, not necessarily today's mutable
-# repo main. Online checks refresh metadata to avoid stale size undercounts;
+# repo main. Complete cached models bypass the network; pending downloads refresh metadata;
 # with a valid local fallback, their network timeout is shortened to 2 seconds.
 # Use validate_plan_download_space PLAN_FILE [CACHE_DIR] once before starting
 # any downloads; separate per-model checks cannot guarantee aggregate capacity.
@@ -212,21 +212,11 @@ def metadata(cache, repo, revision="main"):
     key = (canonical(cache), repo, revision)
     if key in METADATA_MEMO:
         return METADATA_MEMO[key]
-    local = None
-    for root in repo_roots(cache, repo):
-        try:
-            with open(root / "metadata.json", encoding="utf-8") as stream:
-                candidate = json.load(stream)
-            if (isinstance(candidate, dict) and isinstance(candidate.get("siblings"), list)
-                    and candidate.get("id", repo) == repo
-                    and (revision == "main" or candidate.get("sha") == revision)):
-                local = candidate
-                break
-        except (OSError, ValueError):
-            pass
+    local = gguf_source.local_metadata(cache, repo, revision)
     offline = any(os.environ.get(name, "").lower() in ("1", "true", "yes", "on")
                   for name in ("HF_HUB_OFFLINE", "PUSHBUTTON_HF_OFFLINE"))
-    if offline:
+    use_cached = os.environ.get("PUSHBUTTON_HF_USE_CACHED_METADATA") == "1"
+    if offline or (use_cached and local is not None):
         if local is None:
             raise ValueError(f"Cannot determine download size for {repo} in offline mode; "
                              "provide complete offline metadata.json")
@@ -237,7 +227,7 @@ def metadata(cache, repo, revision="main"):
     headers = {"User-Agent": "pushbutton-folders/1"}
     headers.update(gguf_source.hf_headers())
     try:
-        with gguf_source.safe_open(urllib.request.Request(url, headers=headers),
+        with gguf_source.hf_open(urllib.request.Request(url, headers=headers),
                                    timeout=2 if local is not None else 15) as response:
             data = json.load(response)
         if (not isinstance(data, dict) or not isinstance(data.get("siblings"), list)
@@ -251,21 +241,7 @@ def metadata(cache, repo, revision="main"):
                              "provide offline metadata.json or restore HF connectivity") from error
         data = local
     else:
-        root = repo_roots(cache, repo)[0]
-        staging = root / (".metadata-" + uuid.uuid4().hex + ".json")
-        try:
-            root.mkdir(parents=True, exist_ok=True)
-            fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(data, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(staging, root / "metadata.json")
-        except OSError as error:
-            print(f"Warning: could not cache HF metadata for {repo}: {error}", file=sys.stderr)
-        finally:
-            if staging.exists():
-                staging.unlink()
+        gguf_source.store_metadata(cache, repo, data, revision)
     METADATA_MEMO[key] = data
     return data
 
@@ -311,6 +287,12 @@ def download_remaining(spec, cache):
               f"{remaining / GIB:.2f} GiB remaining (complete cache files only).", file=sys.stderr)
         return remaining
     repo = source["repo"]
+    cached = gguf_source.find_cached(spec, cache)
+    if cached:
+        total = sum(item["size"] for item in cached[1])
+        print(f"GGUF download: {total / GIB:.2f} GiB total, "
+              "0.00 GiB remaining (complete cache files only).", file=sys.stderr)
+        return 0
     data = metadata(cache, repo, source["revision"])
     files = {}
     for entry in data["siblings"]:
@@ -345,30 +327,10 @@ def download_remaining(spec, cache):
         if type(size) is not int or size <= 0:
             raise ValueError("unknown GGUF size: " + name)
         total += size
-        candidates = []
-        digest = lfs.get("sha256") or entry.get("blobId")
-        for root in repo_roots(cache, repo):
-            if isinstance(digest, str) and re.fullmatch(r"[a-fA-F0-9]{40,64}", digest):
-                candidates.append(root / "blobs" / digest)
-            sha = data.get("sha")
-            if isinstance(sha, str) and re.fullmatch(r"[a-fA-F0-9]{40,64}", sha):
-                candidates.append(root / "snapshots" / sha / name)
-                candidates.append(root / sha / name)
-        # llama.cpp's flat cache uses owner_repo_filename (slashes become _).
-        candidates.append(pathlib.Path(cache) / (repo.replace("/", "_") + "_" + name.replace("/", "_")))
-        complete = False
-        for candidate in candidates:
-            try:
-                resolved = candidate.resolve()
-                if ".downloadInProgress" in str(resolved) or resolved.name.endswith(".incomplete"):
-                    continue
-                if pathlib.Path(str(candidate) + ".aria2").exists():
-                    continue
-                if candidate.is_file() and candidate.stat().st_size == size:
-                    complete = True
-                    break
-            except OSError:
-                pass
+        item = {"name": name, "size": size, "sha256": lfs.get("sha256") or entry.get("blobId")}
+        candidates = gguf_source.local_file_candidates(cache, repo, data.get("sha"), item,
+                                                      include_flat=source["revision"] == "main")
+        complete = any(gguf_source.complete_local_file(candidate, size) for candidate in candidates)
         if not complete:
             sha = data.get("sha")
             stable = isinstance(sha, str) and bool(re.fullmatch(r"[a-fA-F0-9]{40,64}", sha))
@@ -406,9 +368,9 @@ def plan_download_required(plan_file, cache):
         raise ValueError("download plan has no server/worker hf_spec entries")
     remaining = sum(download_remaining(spec, cache) for spec in specs)
     print(f"Download plan: {len(specs)} distinct model spec(s), "
-          f"{remaining / GIB:.2f} GiB remaining + 10 GiB safety reserve.",
+          f"{remaining / GIB:.2f} GiB remaining + {10 if remaining else 0} GiB safety reserve.",
           file=sys.stderr)
-    return remaining + 10 * GIB
+    return remaining + 10 * GIB if remaining else 0
 
 
 def main():
@@ -516,7 +478,8 @@ def main():
         print("  Customize folders with CLAUDE_LOCAL_STATE, CLAUDE_LOCAL_CACHE, "
               "PUSHBUTTON_CONFIG_DIR, or --local-cache; PUSHBUTTON_DIR sets the install location.")
     elif action == "download":
-        print(download_remaining(args[0], args[1]) + 10 * GIB)
+        remaining = download_remaining(args[0], args[1])
+        print(remaining + 10 * GIB if remaining else 0)
     elif action == "plan-download":
         print(plan_download_required(args[0], canonical(args[1])))
     elif action == "estimate":

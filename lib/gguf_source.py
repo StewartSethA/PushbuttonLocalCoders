@@ -10,9 +10,18 @@ import socket
 import struct
 import urllib.parse
 import urllib.request
+import urllib.error
+import tempfile
+import time
+import sys
+import math
+import email.utils
+from datetime import datetime, timezone
 
 MAX_PREFIX = 8 * 1024 * 1024
 HF_HOST = "huggingface.co"
+_REJECTED_AUTH = set()
+_RATE_LIMITED_UNTIL = 0.0
 
 
 def validate_url(url, dns=True, signed_redirect=False):
@@ -96,7 +105,249 @@ def hf_headers():
             token = path.read_text().strip()
     if token and any(ord(c) < 32 or ord(c) == 127 for c in token):
         raise ValueError("Invalid HF token")
-    return {"Authorization": "Bearer " + token} if token else {}
+    auth = "Bearer " + token if token else None
+    return {"Authorization": auth} if auth and auth not in _REJECTED_AUTH else {}
+
+
+def offline():
+    return any(os.environ.get(name, "").lower() in ("1", "true", "yes", "on")
+               for name in ("HF_HUB_OFFLINE", "PUSHBUTTON_HF_OFFLINE"))
+
+
+def hf_open(request, timeout=30):
+    """Authenticated HF request, with one public retry on rejected credentials.
+
+    Do not treat a genuine 429 as an expired token or evade a rate limit.
+    Respect short Retry-After windows; report longer waits without hammering HF.
+    """
+    global _RATE_LIMITED_UNTIL
+    if offline():
+        raise ValueError("Hugging Face offline mode: network access disabled")
+    if time.monotonic() < _RATE_LIMITED_UNTIL:
+        raise ValueError("Hugging Face rate-limit cooldown is active; use cached models or retry later")
+    rejected = False
+    retries = 0
+    while True:
+        try:
+            return safe_open(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            if (error.code == 401 and request.get_header("Authorization") and not rejected):
+                rejected = True
+                _REJECTED_AUTH.add(request.get_header("Authorization"))
+                request.remove_header("Authorization")
+                print("[pushbutton] Hugging Face token rejected; trying public access once. "
+                      "Renew credentials with hf auth login for authenticated downloads.", file=sys.stderr)
+                error.close()
+                continue
+            if error.code == 429:
+                retry_after = error.headers.get("Retry-After", "") if error.headers else ""
+                try:
+                    delay = float(retry_after)
+                except ValueError:
+                    try:
+                        delay = (email.utils.parsedate_to_datetime(retry_after) -
+                                 datetime.now(timezone.utc)).total_seconds()
+                    except (ValueError, TypeError, OverflowError):
+                        delay = 2 ** (retries + 1)
+                if retries < 2 and 0 <= delay <= 10:
+                    retries += 1
+                    error.close()
+                    time.sleep(delay)
+                    continue
+                _RATE_LIMITED_UNTIL = time.monotonic() + max(30, delay)
+                error.close()
+                raise ValueError("Hugging Face rate limited (HTTP 429). "
+                                 "Wait for the rate-limit window to reset; check/renew HF_TOKEN "
+                                 "or run hf auth login. Cached models remain available.") from error
+            if error.code in (401, 403):
+                error.close()
+                raise ValueError("Hugging Face authorization failed; renew HF_TOKEN or run "
+                                 "hf auth login and confirm repository access.") from error
+            raise
+
+
+def configured_cache():
+    return (os.environ.get("CLAUDE_LOCAL_CACHE") or os.environ.get("PUSHBUTTON_LOCAL_CACHE")
+            or os.environ.get("HF_HUB_CACHE"))
+
+
+def repo_roots(cache, repo):
+    root = pathlib.Path(cache).expanduser().resolve()
+    name = "models--" + repo.replace("/", "--")
+    return [root / prefix / name for prefix in ("", "hub", "hf/hub", "llama")]
+
+
+def local_metadata(cache, repo, revision="main"):
+    for root in repo_roots(cache, repo):
+        paths = [root / "metadata.json"]
+        if re.fullmatch(r"[a-fA-F0-9]{40,64}", revision):
+            paths.insert(0, root / revision / "metadata.json")
+        for path in paths:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if (isinstance(data, dict) and isinstance(data.get("siblings"), list)
+                        and data.get("id", repo) == repo
+                        and (revision == "main" or data.get("sha") == revision)):
+                    return data
+            except (OSError, ValueError):
+                pass
+    return None
+
+
+def store_metadata(cache, repo, data, revision="main"):
+    root = repo_roots(cache, repo)[0]
+    sha = data.get("sha", "")
+    directories = [root / sha] if isinstance(sha, str) and re.fullmatch(r"[a-fA-F0-9]{40,64}", sha) else []
+    if revision == "main":
+        directories.append(root)
+    for directory in directories:
+        staging = None
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".metadata-",
+                                             dir=directory, delete=False) as stream:
+                staging = pathlib.Path(stream.name)
+                json.dump(data, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(staging, directory / "metadata.json")
+        except OSError as error:
+            print(f"Warning: could not cache HF metadata for {repo}: {error}", file=sys.stderr)
+        finally:
+            if staging is not None:
+                staging.unlink(missing_ok=True)
+
+
+def local_file_candidates(cache, repo, revision, item, include_flat=True):
+    name = item["name"]
+    digest = item.get("sha256")
+    for root in repo_roots(cache, repo):
+        if re.fullmatch(r"[a-fA-F0-9]{40,64}", revision or ""):
+            yield root / revision / name
+            yield root / "snapshots" / revision / name
+        if isinstance(digest, str) and re.fullmatch(r"[a-fA-F0-9]{40,64}", digest):
+            yield root / "blobs" / digest
+    # Flat llama.cpp paths are unversioned; only use for the mutable main
+    # selector, with the exact inventory size, never for an explicit commit.
+    if include_flat:
+        yield pathlib.Path(cache).expanduser().resolve() / (repo.replace("/", "_") + "_" + name.replace("/", "_"))
+
+
+def complete_local_file(path, size):
+    try:
+        resolved = path.resolve()
+        return (path.is_file() and path.stat().st_size == size
+                and not any(part.endswith((".incomplete", ".downloadInProgress", ".part", ".aria2"))
+                            for part in resolved.parts)
+                and not pathlib.Path(str(path) + ".aria2").exists()
+                and not pathlib.Path(str(resolved) + ".aria2").exists())
+    except OSError:
+        return False
+
+
+def cached_files(cache, source, data):
+    """Return exact complete files from a known inventory, without networking."""
+    from pushbutton_download import select_files
+    if not data:
+        return None
+    revision = data.get("sha", "")
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-fA-F0-9]{40,64}", revision):
+        return None
+    if source["revision"] != "main" and revision != source["revision"]:
+        return None
+    try:
+        files = select_files(data, source["selector"])
+    except (ValueError, TypeError):
+        return None
+    for item in files:
+        candidates = local_file_candidates(cache, source["repo"], revision, item,
+                                           include_flat=source["revision"] == "main")
+        path = next((p for p in candidates if complete_local_file(p, item["size"])), None)
+        if path is None:
+            return None
+        item["local_path"] = str(path)
+    return files
+
+
+def validate_legacy_file(path, size):
+    with path.open("rb") as stream:
+        read_gguf_metadata(stream.read(min(MAX_PREFIX, size)), file_size=size)
+
+
+def recover_cached_inventory(cache, source):
+    from pushbutton_download import select_files
+    repo = source["repo"]
+    for root in repo_roots(cache, repo):
+        for parent in (root, root / "snapshots"):
+            if not parent.is_dir():
+                continue
+            for directory in sorted(parent.iterdir(), reverse=True):
+                rev = directory.name
+                if (not directory.is_dir() or not re.fullmatch(r"[a-fA-F0-9]{40,64}", rev)
+                        or (source["revision"] != "main" and source["revision"] != rev)
+                        or local_metadata(cache, repo, rev) is not None):
+                    continue
+                entries = []
+                try:
+                    for path in directory.rglob("*.gguf"):
+                        size = path.stat().st_size
+                        if complete_local_file(path, size):
+                            entries.append({"rfilename": path.relative_to(directory).as_posix(), "size": size})
+                    data = {"id": repo, "sha": rev, "siblings": entries, "local_recovered": True}
+                    selected = select_files(data, source["selector"])
+                    for item in selected:
+                        path = directory / item["name"]
+                        validate_legacy_file(path, item["size"])
+                        item["local_path"] = str(path)
+                    # Persist only the validated selection, not unrelated
+                    # uninspected files; don't replace the online main manifest.
+                    return {**data, "siblings": [e for e in entries
+                              if e["rfilename"] in {f["name"] for f in selected}]}, selected
+                except (OSError, ValueError, UnicodeError):
+                    continue
+    if source["revision"] == "main" and local_metadata(cache, repo) is None:
+        base = pathlib.Path(cache).expanduser().resolve()
+        prefix = repo.replace("/", "_") + "_"
+        entries = []
+        try:
+            for path in base.glob(prefix + "*.gguf"):
+                size = path.stat().st_size
+                if complete_local_file(path, size):
+                    entries.append({"rfilename": path.name[len(prefix):], "size": size})
+            data = {"id": repo, "siblings": entries, "local_only": True}
+            selected = select_files(data, source["selector"])
+            for item in selected:
+                path = base / (prefix + item["name"])
+                validate_legacy_file(path, item["size"])
+                item["local_path"] = str(path)
+            return data, selected
+        except (OSError, ValueError, UnicodeError):
+            pass
+    return None
+
+
+def find_cached(text, cache):
+    """Return a verified local inventory for this selector, or None."""
+    source = parse_source(text)
+    if not source["repo"] or not cache:
+        return None
+    data = local_metadata(cache, source["repo"], source["revision"])
+    files = cached_files(cache, source, data)
+    if files:
+        return data, files
+    # Older fully downloaded revisions remain usable after main moves.
+    if source["revision"] == "main":
+        for root in repo_roots(cache, source["repo"]):
+            if not root.is_dir():
+                continue
+            for directory in sorted(root.iterdir(), reverse=True):
+                if not re.fullmatch(r"[a-fA-F0-9]{40,64}", directory.name):
+                    continue
+                older = local_metadata(cache, source["repo"], directory.name)
+                files = cached_files(cache, {**source, "revision": directory.name}, older)
+                if files:
+                    return older, files
+    return recover_cached_inventory(cache, source)
 
 
 def _filename(name):
@@ -164,12 +415,13 @@ def is_source(text):
 def fetch_metadata(repo, revision="main"):
     url = (f"https://{HF_HOST}/api/models/{repo}/revision/"
            f"{urllib.parse.quote(revision, safe='')}?blobs=true")
-    with safe_open(urllib.request.Request(url, headers=hf_headers())) as response:
+    with hf_open(urllib.request.Request(url, headers=hf_headers())) as response:
         data = response.read(MAX_PREFIX + 1)
     if len(data) > MAX_PREFIX:
         raise ValueError("Hugging Face metadata exceeds safety limit")
     result = json.loads(data)
-    if not isinstance(result, dict) or not isinstance(result.get("siblings"), list):
+    if (not isinstance(result, dict) or not isinstance(result.get("siblings"), list)
+            or result.get("id", repo) != repo):
         raise ValueError("Invalid Hugging Face metadata")
     return result
 
@@ -222,7 +474,7 @@ def search_gguf_repositories(base_model):
         if url in seen_pages:
             break
         seen_pages.add(url)
-        with safe_open(urllib.request.Request(url, headers=hf_headers())) as response:
+        with hf_open(urllib.request.Request(url, headers=hf_headers())) as response:
             data = response.read(MAX_PREFIX + 1)
             links = response.headers.get("Link", "")
         if len(data) > MAX_PREFIX:
@@ -257,22 +509,48 @@ def cache_directory(cache, resolved):
     return root / "urls" / resolved["revision"]
 
 
-def resolve_files(text, metadata=None):
+def resolve_files(text, metadata=None, cache=None):
     source = parse_source(text)
     if source["repo"]:
         # Import lazily: downloader shares this resolver but owns selector validation.
         from pushbutton_download import select_files
-        data = metadata if metadata is not None else fetch_metadata(source["repo"], source["revision"])
+        cache = cache or configured_cache()
+        cached = find_cached(text, cache) if cache and metadata is None else None
+        data = metadata if metadata is not None else (cached[0] if cached else None)
+        if data is None and cache:
+            data = local_metadata(cache, source["repo"], source["revision"])
+            # Reuse the exact inventory from the storage preflight, even for
+            # pending shards. Refresh only when the selector is absent.
+            if data is not None:
+                try:
+                    select_files(data, source["selector"])
+                    if not isinstance(data.get("sha"), str) or not re.fullmatch(r"[a-fA-F0-9]{40,64}", data["sha"]):
+                        data = None
+                except ValueError:
+                    data = None
+        if data is None:
+            if offline():
+                raise ValueError("Hugging Face offline mode: provide complete metadata.json or cached model")
+            data = fetch_metadata(source["repo"], source["revision"])
+            if cache:
+                store_metadata(cache, source["repo"], data, source["revision"])
+        if cached and data.get("local_only"):
+            files = cached[1]
+            return {**source, "requested_revision": source["revision"], "local_only": True,
+                    "files": files, "weight_bytes": sum(f["size"] for f in files),
+                    "download_spec": text}
         revision = data.get("sha", "")
-        if not re.fullmatch(r"[a-fA-F0-9]{40,64}", revision):
+        if not isinstance(revision, str) or not re.fullmatch(r"[a-fA-F0-9]{40,64}", revision):
             raise ValueError("Cannot confirm Hugging Face model revision")
         if re.fullmatch(r"[a-fA-F0-9]{40,64}", source["revision"]) and revision != source["revision"]:
             raise ValueError("Hugging Face metadata does not match pinned revision")
-        files = select_files(data, source["selector"])
+        files = cached[1] if cached else select_files(data, source["selector"])
         for item in files:
             item["url"] = (f"https://{HF_HOST}/{source['repo']}/resolve/{revision}/"
                            + urllib.parse.quote(item["name"]))
     else:
+        if offline():
+            raise ValueError("GGUF URL resolution requires a network connection in offline mode")
         url = source["url"]
         validate_url(url)
         name = _filename(urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]))
@@ -285,7 +563,7 @@ def resolve_files(text, metadata=None):
         revision = hashlib.sha256(
             (url + "\n" + str(size) + "\n" + etag + "\n" + modified).encode()).hexdigest()
         files = [{"name": name, "size": size, "url": url, "etag": etag}]
-    return {**source, "revision": revision, "files": files,
+    return {**source, "requested_revision": source["revision"], "revision": revision, "files": files,
             "weight_bytes": sum(f["size"] for f in files),
             "download_spec": files[0]["url"]}
 
@@ -305,7 +583,7 @@ class _NeedMore(ValueError):
     pass
 
 
-def read_gguf_metadata(data):
+def read_gguf_metadata(data, file_size=None):
     """Read GGUF v2/v3 metadata only; never parse tensors or execute model code."""
     offset = 0
 
@@ -350,7 +628,7 @@ def read_gguf_metadata(data):
 
     if take(4) != b"GGUF" or number("I") not in (2, 3):
         raise ValueError("Expected GGUF v2/v3 weights")
-    number("Q")
+    tensor_count = number("Q")
     count = number("Q")
     if count > 100000:
         raise ValueError("GGUF metadata count exceeds safety limit")
@@ -363,6 +641,44 @@ def read_gguf_metadata(data):
             if key in result:
                 raise ValueError("Duplicate GGUF metadata key")
             result[key] = item
+    if file_size is not None:
+        # Recover a legacy final cache file without a saved Hub inventory only
+        # when its GGUF tensor directory demonstrably fits the actual file.
+        # Unknown tensor formats deliberately require trusted size metadata.
+        types = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22),
+                 7: (32, 24), 8: (32, 34), 9: (32, 36), 10: (256, 84),
+                 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210),
+                 15: (256, 292), 16: (256, 66), 17: (256, 74), 18: (256, 98),
+                 19: (256, 50), 20: (32, 18), 21: (256, 110), 22: (256, 82),
+                 23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4),
+                 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2)}
+        if not 0 < tensor_count <= 1000000:
+            raise ValueError("Invalid GGUF tensor count")
+        alignment = result.get("general.alignment", 32)
+        if type(alignment) is not int or not 0 < alignment <= 4096 or alignment & (alignment - 1):
+            raise ValueError("Invalid GGUF alignment")
+        spans = []
+        for _ in range(tensor_count):
+            string()
+            ndim = number("I")
+            if not 1 <= ndim <= 4:
+                raise ValueError("Invalid GGUF tensor dimensions")
+            dims = [number("Q") for _ in range(ndim)]
+            kind, position = number("I"), number("Q")
+            if kind not in types or not all(dims) or position % alignment:
+                raise ValueError("Cannot validate local GGUF tensor layout")
+            block, size = types[kind]
+            if dims[0] % block:
+                raise ValueError("Invalid GGUF tensor block size")
+            spans.append((position, position + math.prod(dims) // block * size))
+        data_start = (offset + alignment - 1) // alignment * alignment
+        end = 0
+        for start, stop in sorted(spans):
+            if start < end:
+                raise ValueError("Overlapping GGUF tensors")
+            end = stop
+        if data_start + end > file_size:
+            raise ValueError("Truncated GGUF tensor data")
     return result
 
 
@@ -438,9 +754,8 @@ def resolve_source(text):
         raise ValueError("Architecture planning requires a single GGUF model variant")
     resolved = resolve_files(text)
     item = resolved["files"][0]
-    cache = (os.environ.get("CLAUDE_LOCAL_CACHE") or os.environ.get("PUSHBUTTON_LOCAL_CACHE")
-             or os.environ.get("HF_HUB_CACHE"))
-    local = cache_directory(cache, resolved) / item["name"] if cache else None
+    cache = configured_cache()
+    local = pathlib.Path(item["local_path"]) if item.get("local_path") else (cache_directory(cache, resolved) / item["name"] if cache else None)
     limit = min(128 * 1024, item["size"])
     while True:
         if local and local.is_file() and local.stat().st_size == item["size"] and not pathlib.Path(
@@ -452,7 +767,7 @@ def resolve_source(text):
             headers["Range"] = f"bytes=0-{limit - 1}"
             if item.get("etag"):
                 headers["If-Match"] = item["etag"]
-            with safe_open(urllib.request.Request(item["url"], headers=headers)) as response:
+            with (hf_open if resolved["repo"] else safe_open)(urllib.request.Request(item["url"], headers=headers)) as response:
                 if _response_size(response) != item["size"]:
                     raise ValueError("GGUF size changed during metadata resolution")
                 if response.status == 206 and not response.headers.get("Content-Range", "").startswith("bytes 0-"):
@@ -474,11 +789,14 @@ def resolve_source(text):
 def download(text, cache_dir):
     """Download an exact source safely and return its first GGUF shard path."""
     from pushbutton_download import download_safe, reuse_blobs, validate_space
-    resolved = resolve_files(text)
+    resolved = resolve_files(text, cache=cache_dir)
+    if resolved.get("local_only"):
+        return pathlib.Path(resolved["files"][0]["local_path"])
     directory = cache_directory(cache_dir, resolved)
     directory.mkdir(parents=True, exist_ok=True)
-    reuse_blobs(directory, resolved["files"])
-    manifest = {**resolved, "directory": str(directory)}
+    reuse_blobs(directory, resolved["files"], cache_dir, resolved["repo"], resolved["revision"],
+                include_flat=resolved.get("requested_revision", "main") == "main")
+    manifest = {**resolved, "directory": str(directory), "cache": str(cache_dir)}
     validate_space(manifest)
     download_safe(manifest)
     return directory / resolved["files"][0]["name"]

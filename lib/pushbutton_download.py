@@ -20,8 +20,7 @@ def display_name(name, limit=72):
 
 
 def complete(path, size):
-    return (path.is_file() and path.stat().st_size == size
-            and not pathlib.Path(str(path) + ".aria2").exists())
+    return gguf_source.complete_local_file(path, size)
 
 
 def select_files(metadata, quant):
@@ -108,7 +107,7 @@ def validate_space(manifest, reuse_partial=False):
             "Use --local-cache /bigger/disk, choose a smaller quant, or free space.")
 
 
-def reuse_blobs(directory, files):
+def reuse_blobs(directory, files, cache=None, repo=None, revision=None, include_flat=True):
     root = os.path.realpath(directory)
     for item in files:
         target = directory / item["name"]
@@ -122,35 +121,66 @@ def reuse_blobs(directory, files):
         if target.exists():
             continue
         digest = item.get("sha256")
-        if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
-            continue
-        blob = directory.parent / "blobs" / digest
-        if complete(blob, item["size"]):
+        candidates = []
+        if item.get("local_path"):
+            candidates.append(pathlib.Path(item["local_path"]))
+        if cache and repo:
+            candidates.extend(gguf_source.local_file_candidates(cache, repo, revision, item, include_flat))
+        elif isinstance(digest, str) and re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+            candidates.append(directory.parent / "blobs" / digest)
+        for candidate in candidates:
+            if candidate == target or not complete(candidate, item["size"]):
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
-                os.link(blob, target)
+                # Hard-link a verified file; never allocate a second copy of
+                # multi-GB weights. HF snapshot links are dereferenced.
+                os.link(candidate.resolve(), target)
             except OSError:
-                # Never copy multi-GB weights just to migrate a cache.
                 continue
             print(f"[pushbutton] Reusing cached {display_name(item['name'])}", file=sys.stderr)
+            break
 
 
 def prepare(spec, cache, work):
     if any(ord(c) < 32 for c in str(pathlib.Path(cache).expanduser().resolve())):
         raise ValueError("Model folder must not contain control characters")
-    resolved = gguf_source.resolve_files(spec)
+    resolved = gguf_source.resolve_files(spec, cache=cache)
     repo, revision, files = resolved["repo"], resolved["revision"], resolved["files"]
-    headers = gguf_source.hf_headers() if repo else {}
-    directory = gguf_source.cache_directory(cache, resolved)
-    directory.mkdir(parents=True, exist_ok=True)
-    reuse_blobs(directory, files)
+    # When all shards already sit together under their real GGUF names,
+    # launch in place (including HF snapshot symlinks and flat cache files).
+    # Content-addressed blobs still need canonical names/hard links.
+    local_paths = [pathlib.Path(f["local_path"]) for f in files if f.get("local_path")]
+    direct = (len(local_paths) == len(files)
+              and len({path.parent for path in local_paths}) == 1
+              and all(path.name.lower().endswith(".gguf") for path in local_paths))
+    if direct and len(local_paths) > 1:
+        shards = [re.fullmatch(r"(.*)-(\d{5})-of-(\d{5})\.gguf", path.name) for path in local_paths]
+        direct = (all(shards) and len({m[1] for m in shards}) == 1
+                  and {int(m[3]) for m in shards} == {len(files)}
+                  and [int(m[2]) for m in shards] == list(range(1, len(files) + 1)))
+    if direct:
+        directory = local_paths[0].parent
+        files = [{**item, "name": path.name} for item, path in zip(files, local_paths)]
+    elif resolved.get("local_only"):
+        raise ValueError("Cached GGUF shards do not share a usable local filename layout")
+    else:
+        directory = gguf_source.cache_directory(cache, resolved)
+        directory.mkdir(parents=True, exist_ok=True)
+        reuse_blobs(directory, files, cache, repo, revision,
+                    include_flat=resolved["requested_revision"] == "main")
+    headers = gguf_source.hf_headers() if repo and any(not complete(
+        directory / f["name"], f["size"]) for f in files) else {}
     classic_spec = bool(re.fullmatch(r"[\w.-]+/[\w.-]+:[A-Za-z0-9_.-]+", spec))
     manifest = {"repo": repo, "spec": spec, "revision": revision,
+                "requested_revision": resolved["requested_revision"],
                 "directory": str(directory), "cache": str(pathlib.Path(cache).expanduser().resolve()),
                 "files": files, "model_path": str(directory / files[0]["name"]),
                 "safe_download": not classic_spec or bool(headers)}
-    validate_space(manifest, reuse_partial=os.environ.get("PUSHBUTTON_NO_PARALLEL") != "1")
     pending = [f for f in files if not complete(directory / f["name"], f["size"])]
+    if pending and gguf_source.offline():
+        raise ValueError("Hugging Face offline mode: model weights are not fully cached")
+    validate_space(manifest, reuse_partial=os.environ.get("PUSHBUTTON_NO_PARALLEL") != "1")
     manifest["download_bytes"] = sum(f["size"] for f in pending)
     work = pathlib.Path(work)
     (work / "manifest.json").write_text(json.dumps(manifest))
@@ -180,7 +210,8 @@ def prepare(spec, cache, work):
 def download_safe(manifest):
     """Sequential resume with validated redirects and credentials scoped to HF."""
     directory = pathlib.Path(manifest["directory"])
-    reuse_blobs(directory, manifest["files"])
+    reuse_blobs(directory, manifest["files"], manifest.get("cache"), manifest.get("repo"), manifest.get("revision"),
+                include_flat=manifest.get("requested_revision", "main") == "main")
     for item in manifest["files"]:
         target = directory / item["name"]
         if complete(target, item["size"]):
@@ -197,7 +228,8 @@ def download_safe(manifest):
             headers["Range"] = f"bytes={offset}-"
         if item.get("etag"):
             headers["If-Match"] = item["etag"]
-        with gguf_source.safe_open(urllib.request.Request(item["url"], headers=headers)) as response:
+        with (gguf_source.hf_open if manifest["repo"] else gguf_source.safe_open)(
+                urllib.request.Request(item["url"], headers=headers)) as response:
             if gguf_source._response_size(response) != item["size"]:
                 raise ValueError("GGUF size changed; resolve source again")
             append = offset and response.status == 206

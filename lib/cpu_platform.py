@@ -974,7 +974,7 @@ def choose_profile(model: str, settings: dict, info: CPUInfo, ram_cap_mib: int |
     spec = detected_spec(info, threads)
     depth = min(int(settings["context"]), 8192)
     cands = []
-    for p in base.PROFILES[model]:
+    for p in base.cache_ranked_profiles(base.PROFILES[model], settings):
         if not capacity.matches_quant(p.quant, settings) or settings["context"] > p.native_context:
             continue
         p2 = replace(p, kv_k=settings.get("kv_k", p.kv_k), kv_v=settings.get("kv_v", p.kv_v))
@@ -989,6 +989,9 @@ def choose_profile(model: str, settings: dict, info: CPUInfo, ram_cap_mib: int |
         cands.append((p2, req, in_fast, est["depths"][0]["tg_tps"]))
     if not cands:
         return None
+    cached = [c for c in cands if c[0].cached]
+    if cached:
+        cands = cached
     if fast_cap and any(c[2] and c[0].quality >= 80 for c in cands):
         pick = max((c for c in cands if c[2] and c[0].quality >= 80), key=lambda c: c[0].quality)
     else:

@@ -17,6 +17,7 @@ on:
       - "lib/pushbutton_download.*"
       - "lib/gguf_source.py"
       - "tests/test_pushbutton_download.py"
+      - "tests/test_cache_first_models.py"
       - "tests/test_claude_local.py"
       - "tests/test_frontend_startup.py"
       - "tests/test_claude_local_scheduler.py"
@@ -40,6 +41,7 @@ on:
       - "lib/pushbutton_download.*"
       - "lib/gguf_source.py"
       - "tests/test_pushbutton_download.py"
+      - "tests/test_cache_first_models.py"
       - "tests/test_claude_local.py"
       - "tests/test_frontend_startup.py"
       - "tests/test_claude_local_scheduler.py"
@@ -70,7 +72,9 @@ jobs:
       - name: Unit tests
         run: python3 -m unittest -v tests/test_claude_local.py tests/test_claude_local_scheduler.py tests/test_frontend_startup.py tests/test_folders.py tests/test_storage_launchers.py
       - name: Download tests
-        run: python3 -m unittest discover -s tests -p test_pushbutton_download.py -v
+        run: |
+          python3 -m unittest discover -s tests -p test_pushbutton_download.py -v
+          python3 -m unittest discover -s tests -p test_cache_first_models.py -v
 
   python38-download-tests:
     runs-on: ubuntu-latest

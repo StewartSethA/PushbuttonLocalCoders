@@ -35,7 +35,7 @@ _pushbutton_prepare_download() {
         python3 "$PUSHBUTTON_DOWNLOAD_PY" prepare "$1" "$2" "$3" || return
     # Allow the folder-management layer to impose additional storage policy.
     if declare -F validate_download_space >/dev/null; then
-        validate_download_space "$2" "$1" || return
+        PUSHBUTTON_HF_USE_CACHED_METADATA=1 validate_download_space "$2" "$1" || return
     fi
 }
 

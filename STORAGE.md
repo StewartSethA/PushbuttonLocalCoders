@@ -71,12 +71,26 @@ cached files, not incomplete temporary downloads, and requires remaining bytes
 plus **10 GiB** free on the cache filesystem. Multi-model plans are checked
 before provisioning, with a fresh check before each download. Plan preflight,
 parallel downloads, and sequential fallback all use the same fixed 10 GiB
-reserve, independent of total filesystem size.
+reserve, independent of total filesystem size. A fully cached plan needs no download reserve.
+
+Automatic model aliases prefer fully cached, compatible quantizations before
+selecting a downloadable quant. Existing weights do not override explicit
+`@quant=Q`, `@bits=N`, GPU placement, context, or slot constraints. When cached
+quants cannot fit the requested configuration, automatic planning stops rather
+than silently selecting a new download. Set `PUSHBUTTON_ALLOW_NEW_QUANT=1` or
+explicitly request another quant to permit a new selection.
+
+The planner, preflight and downloader recognize completed revision directories,
+Hub snapshots/blobs, and llama.cpp flat caches. With no saved inventory, legacy
+finalized GGUF files can be reused when all shards and their supported tensor
+data extents validate locally; unknown tensor formats require size metadata.
+No new copy of a completed model is downloaded merely to change the cache layout.
 
 For offline checks, store the Hugging Face model API response at
 `<cache>/models--OWNER--REPO/metadata.json` (online checks also cache this response).
-Set `HF_HUB_OFFLINE=1` or `PUSHBUTTON_HF_OFFLINE=1` to use it without a network
-request. It must contain `siblings` entries
+Complete cached weights use this inventory without a network request even
+in normal online mode. Set `HF_HUB_OFFLINE=1` or `PUSHBUTTON_HF_OFFLINE=1`
+to forbid Hugging Face metadata and GGUF downloads entirely. It must contain `siblings` entries
 with `rfilename` and exact byte `size` (or `lfs.size`). Include the blob digest
 (`lfs.sha256`) to recognize cached blobs; the optional repository `sha`
 identifies snapshot paths.
@@ -173,12 +187,15 @@ failure or interruption. **Keep both files and re-run the same launcher** to
 resume; a partial-download message identifies them. New upstream revisions use a
 new directory rather than mixing old and new shards.
 
-If aria2c cannot be installed or fails to download, the Hugging Face CLI is used
-with live progress, one file at a time. Its private environment, when needed, is
-stored under `$CLAUDE_LOCAL_STATE/download-venv` (default:
-`~/.local/share/pushbutton/claude-local/download-venv`). Hugging Face authentication
-uses `HF_TOKEN` or the saved Hugging Face token. The fallback uses its own resume
-metadata and may restart an aria2 partial file, but skips completed shards;
+If aria2c cannot be installed or fails to download, the validated sequential
+Python downloader resumes one file at a time. Hugging Face authentication uses
+`HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN` or the saved Hugging Face token. A rejected
+HTTP 401 token produces a renewal diagnostic and one anonymous public-access
+retry; gated repositories still require valid credentials. HTTP 429 respects
+short Retry-After delays and otherwise stops instead of repeatedly probing the
+Hub. Renew stale credentials with `hf auth login` (also replace a stale
+`HF_TOKEN` override). The downloader may restart an aria2 partial file, but
+skips completed shards;
 space is checked again to allow
 for temporary copies. `--no-parallel` disables aria2c and automatic installation.
 
@@ -190,8 +207,8 @@ network. Cached-only launches do not add download events.
 
 Existing content-addressed llama.cpp/Hugging Face blobs in the chosen cache are
 reused with hard links when metadata identifies their SHA-256 and size; they are
-never copied or deleted. Other cache layouts are left untouched and may require
-a new download into the revision directories.
+never copied or deleted. Compatible snapshots and flat cache files are reused
+without transferring weights again.
 Choose a larger disk with `--local-cache /mnt/bigdisk/models`, select a smaller
 quant, or free space if validation refuses a download. Offline metadata queries,
 unavailable packages, authentication failures, and unreachable servers can

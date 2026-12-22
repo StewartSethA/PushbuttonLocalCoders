@@ -781,6 +781,7 @@ print(int(os.environ['TEST_FREE_BYTES'])-used,1)
                 commands = [
                     f'source "{ROOT / "lib/pushbutton_folders.sh"}"',
                     f'validate_plan_download_space "{plan}" "$2" || exit $?',
+                    'unset HF_HUB_OFFLINE',
                 ]
                 for repo, quant, _, _ in models:
                     commands.append(f'download_model_fast {repo}:{quant} "$2" MODEL_PATH || exit $?')

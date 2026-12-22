@@ -184,6 +184,7 @@ def expand_workers(requests: list[WorkerRequest], agents: int | None) -> list[Wo
 def score(c: base.Candidate) -> tuple[int, ...]:
     return (
         -int(c.headroom_mib < 0),
+        int(c.profile.cached),
         -c.card_count,
         c.profile.quality,
         c.headroom_mib,
@@ -198,9 +199,9 @@ def _near_best(candidates: list[base.Candidate], quality_slack: int = 3) -> list
         return candidates
     best = {}
     for c in candidates:
-        fits = c.headroom_mib >= 0
+        fits = (c.headroom_mib >= 0, c.profile.cached)
         best[fits] = max(best.get(fits, c.profile.quality), c.profile.quality)
-    kept = [c for c in candidates if c.profile.quality >= best[c.headroom_mib >= 0] - quality_slack]
+    kept = [c for c in candidates if c.profile.quality >= best[(c.headroom_mib >= 0, c.profile.cached)] - quality_slack]
     return kept or candidates
 
 
@@ -278,7 +279,7 @@ def choose_workers(requests: list[WorkerRequest], gpus: list[base.GPU], context:
     @lru_cache(maxsize=None)
     def search(i: int, used: int):
         if i == len(requests):
-            return (0, 0, 0, 0, 0, 0, 0), ()
+            return (0,) * 8, ()
         best = None
         for c in candidates[i]:
             if c.mask & used:

@@ -107,6 +107,7 @@ class Profile:
     sliding_kv_width: int = 0
     sliding_window: int = 0
     gpu_weight_mib: float | None = None
+    cached: bool = False
 
     @property
     def hf_spec(self) -> str:
@@ -497,11 +498,35 @@ def gpu_subsets(gpus: list[GPU]) -> Iterable[tuple[int, ...]]:
         yield from itertools.combinations(positions, n)
 
 
+def cache_ranked_profiles(profiles, settings=None):
+    """Prefer existing complete local weights, subject to hard fit constraints."""
+    import gguf_source
+    cache = gguf_source.configured_cache()
+    if not cache:
+        return profiles
+    ranked = []
+    for profile in profiles:
+        try:
+            found = gguf_source.find_cached(profile.hf_spec, cache)
+        except (ValueError, OSError):
+            found = None
+        ranked.append(replace(profile, cached=bool(found)))
+    ranked = tuple(sorted(ranked, key=lambda p: not p.cached))
+    settings = settings or {}
+    cached = tuple(p for p in ranked if p.cached)
+    if (cached and not any(settings.get(key) for key in ("quant", "bits"))
+            and os.environ.get("PUSHBUTTON_ALLOW_NEW_QUANT") != "1"):
+        # An automatic alias must not silently start a large new download
+        # merely because a previously cached quant is temporarily too large.
+        return cached
+    return ranked
+
+
 def best_profile_for_capacity(
     model: str, capacity_mib: int, context: int, settings: dict | None = None,
     profiles: tuple[Profile, ...] | None = None,
 ) -> tuple[Profile, int] | None:
-    profiles = PROFILES[model] if profiles is None else profiles
+    profiles = cache_ranked_profiles(PROFILES[model], settings) if profiles is None else profiles
     if not profiles:
         return None
     settings = capacity.resolve_options(
@@ -531,6 +556,7 @@ def placement_candidates(model: str, gpus: list[GPU], context: int,
                          settings: dict | None = None, exact_gpus=None,
                          profiles: tuple[Profile, ...] | None = None) -> list[Candidate]:
     raw: list[Candidate] = []
+    profiles = cache_ranked_profiles(PROFILES[model] if profiles is None else profiles, settings)
     for positions in gpu_subsets(gpus):
         group = [gpus[p] for p in positions]
         if exact_gpus is not None and {g.index for g in group} != set(exact_gpus):
@@ -562,7 +588,7 @@ def placement_candidates(model: str, gpus: list[GPU], context: int,
             other is not c
             and other.card_count < c.card_count
             and (other.headroom_mib >= 0 or c.headroom_mib < 0)
-            and other.profile.quality >= c.profile.quality
+            and (other.profile.cached, other.profile.quality) >= (c.profile.cached, c.profile.quality)
             and (other.mask & c.mask) == other.mask
             for other in raw
         )
@@ -582,6 +608,7 @@ def single_model_choice(
         candidates,
         key=lambda c: (
             c.headroom_mib < 0,
+            not c.profile.cached,
             c.card_count,             # do not split unless necessary
             -c.free_mib,              # most free remaining first
             -c.link_score,            # then max system-aware PCIe capability
@@ -597,6 +624,7 @@ def _candidate_score(c: Candidate, sonnet_model: str) -> tuple[int, ...]:
     is_sonnet = c.model == sonnet_model
     return (
         -int(c.headroom_mib < 0),              # prefer complete fitting plans
+        int(c.profile.cached),                # avoid new downloads when a cached quant fits
         -c.card_count,                         # preserve concurrency
         c.profile.quality,                    # maximize aggregate quant quality
         c.free_mib if is_sonnet else 0,       # roomy daily-driver placement
@@ -639,7 +667,7 @@ def joint_model_choices(
         for model in order:
             available = {gpus.index(g) for g in remaining}
             viable = [c for c in candidates[model] if set(c.gpu_positions) <= available]
-            local = min(viable, key=lambda c: (c.headroom_mib < 0, c.card_count, -c.free_mib, -c.link_score,
+            local = min(viable, key=lambda c: (c.headroom_mib < 0, not c.profile.cached, c.card_count, -c.free_mib, -c.link_score,
                                                -c.profile.quality, -c.speed_score)) if viable else None
             if local is None:
                 return None
@@ -668,7 +696,7 @@ def joint_model_choices(
         key=lambda m: min(c.required_mib for c in candidates[m]),
         reverse=True,
     )
-    zero_score = (0,) * 10
+    zero_score = (0,) * 11
 
     @lru_cache(maxsize=None)
     def search(
@@ -738,7 +766,7 @@ def unplaceable_detail(request, gpus: list[GPU], context: int, slots: int = 1,
         where += f" capped at {limit / MIB_PER_GIB:.1f} GiB each"
     label = request.model + (f"@gpu={'+'.join(map(str, request.gpu_indices))}"
                              if request.gpu_indices is not None else "")
-    profiles = PROFILES[request.model] if profiles is None else profiles
+    profiles = cache_ranked_profiles(PROFILES[request.model] if profiles is None else profiles, settings)
     estimates = [(capacity.memory_estimate(p, settings), p) for p in profiles
                  if capacity.matches_quant(p.quant, settings) and settings["context"] <= p.native_context]
     if not estimates:
@@ -760,6 +788,9 @@ def unplaceable_detail(request, gpus: list[GPU], context: int, slots: int = 1,
     text += f"; {where} have {free_mib / MIB_PER_GIB:.1f} GiB free"
     if len(per_gpu) > 1:
         text += f" (largest single GPU {max(per_gpu) / MIB_PER_GIB:.1f} GiB)"
+    if any(p.cached for p in profiles) and not any(settings.get(k) for k in ("quant", "bits")):
+        text += ("; cached quant(s) retained. Specify MODEL@quant=Q explicitly or set "
+                 "PUSHBUTTON_ALLOW_NEW_QUANT=1 to allow an uncached quant download")
     return text
 
 
@@ -863,7 +894,7 @@ def plan(models: list[str], gpus: list[GPU], context: int, slots: int = 1,
                                               quality_filter=False) for i in instances}
     if len(instances) == 1:
         candidates = candidate_map[0]
-        picked = min(candidates, key=lambda c: (c.headroom_mib < 0, c.card_count, -c.free_mib, -c.link_score,
+        picked = min(candidates, key=lambda c: (c.headroom_mib < 0, not c.profile.cached, c.card_count, -c.free_mib, -c.link_score,
                      -c.profile.quality, -c.speed_score,
                      tuple(gpus[p].index for p in c.gpu_positions))) if candidates else None
         choices = [picked] if picked else None
@@ -879,6 +910,10 @@ def plan(models: list[str], gpus: list[GPU], context: int, slots: int = 1,
         for i, request in enumerate(requests):
             if any(key in request.capacity for key in ("quant", "bits")) or request.capacity.get("force"):
                 continue
+            cached = cache_ranked_profiles(PROFILES[request.model], request.capacity)
+            if cached and all(p.cached for p in cached) and os.environ.get("PUSHBUTTON_ALLOW_NEW_QUANT") != "1":
+                fallback_profiles[request.model] = cached
+                continue
             if request.model not in fallback_profiles:
                 fallback_profiles[request.model] = discover_fallback_profiles(request.model)
             candidate_map[i] = candidates_for_request(
@@ -886,7 +921,7 @@ def plan(models: list[str], gpus: list[GPU], context: int, slots: int = 1,
                 profiles=fallback_profiles[request.model])
         if len(instances) == 1:
             picked = min(candidate_map[0], key=lambda c: (
-                c.headroom_mib < 0, c.card_count, -c.free_mib, -c.link_score,
+                c.headroom_mib < 0, not c.profile.cached, c.card_count, -c.free_mib, -c.link_score,
                 -c.profile.quality, -c.speed_score,
                 tuple(gpus[p].index for p in c.gpu_positions))) if candidate_map[0] else None
             choices = [picked] if picked else None
@@ -926,7 +961,11 @@ def plan(models: list[str], gpus: list[GPU], context: int, slots: int = 1,
         settings = request_capacity(request, c.profile, context, slots)
         preferred = next(p for p in PROFILES[request.model]
                          if capacity.matches_quant(p.quant, request.capacity))
-        if c.profile.quant != preferred.quant:
+        if c.profile.cached:
+            print(f"[pushbutton] {request.model}: using cached quant {c.profile.quant}; "
+                  f"preserving {settings['context']:,} token context and {settings['slots']} slot(s).",
+                  file=sys.stderr)
+        elif c.profile.quant != preferred.quant:
             print(f"Warning: {request.model}: automatically selecting next best fit quant "
                   f"{c.profile.quant} instead of {preferred.quant}; "
                   f"{settings['slots']} slot(s) x {settings['context']:,} tokens, "
